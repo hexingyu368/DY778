@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778CommentSort.h"
 #import "DY778CommentSortPolicy.h"
 #import "DY778CommentSortLayout.h"

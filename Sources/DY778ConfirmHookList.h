@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 DY778Confirm_HOOK("AWEPlayInteractionLikeElement", "onLikeTappedWithExtraInfo:", O, Like, Toggle, -1, -1)
 DY778Confirm_HOOK("AWEPlayInteractionLikeElement", "triggerButtonClicked", V, Like, Toggle, -1, -1)
 DY778Confirm_HOOK("AWEPlayInteractionLikeElementViewModel", "onLikeButtonClicked:", O, Like, Toggle, -1, -1)

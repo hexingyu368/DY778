@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778LiveToolsEditor.h"
 #import "DY778LiveToolsPresets.h"
 #import "DY778LiveToolsPolicy.h"

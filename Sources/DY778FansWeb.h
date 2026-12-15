@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778FansModel.h"
 
 typedef void (^DY778FansWebReply)(id response, NSError *error);

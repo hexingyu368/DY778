@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778LiveAnalysisBattle.h"
 #import "DY778LiveAnalysisTransport.h"
 #import "DY778LiveAnalysisGifts.h"

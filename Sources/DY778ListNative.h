@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778Core.h"
 
 FOUNDATION_EXPORT BOOL DY778ListMethod(id object, NSString *name, const char *result, const char *arguments);

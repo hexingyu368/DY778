@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778LiveIdentityScope.h"
 static NSString * const DY778IdentityRequestContextKey = @"DY778.liveIdentity.requestContext";
 static const NSTimeInterval DY778IdentityCardSelectionLifetime = 30.0;

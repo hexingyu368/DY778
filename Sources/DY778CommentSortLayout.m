@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778CommentSortLayout.h"
 
 static BOOL DYCSVisible(UIView *view,UIView *root,BOOL requireInput) {

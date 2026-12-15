@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778LiveIdentity.h"
 #import "DY778LiveIdentityPolicy.h"
 #import "DY778LiveIdentityScope.h"

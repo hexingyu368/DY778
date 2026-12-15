@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778SuperLuckyRecords.h"
 #include <math.h>
 static NSString *SLRText(id v,NSUInteger limit) {

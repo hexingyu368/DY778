@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import <UIKit/UIKit.h>
 FOUNDATION_EXPORT NSDictionary *DY778LampNativeContext(UIViewController *owner,NSString *room);
 FOUNDATION_EXPORT NSDictionary *DY778LampNativePrepare(NSDictionary *context,NSDictionary *snapshot,NSDictionary *task);

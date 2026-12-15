@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778SettingsSearch.h"
 static NSString *DSNormalize(NSString *s) {
     if (![s isKindOfClass:NSString.class]) return @"";

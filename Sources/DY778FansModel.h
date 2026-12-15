@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778FansRuntime.h"
 
 typedef NS_ENUM(NSInteger, DY778FansInputMode) { DY778FansInputAutomatic, DY778FansInputHandle, DY778FansInputUID };

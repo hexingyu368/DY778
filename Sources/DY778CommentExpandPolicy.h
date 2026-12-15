@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #ifndef DY778CommentExpandPolicy_h
 #define DY778CommentExpandPolicy_h
 #include <stdbool.h>

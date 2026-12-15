@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #pragma once
 #include <math.h>
 typedef struct { double x,y,width,height; } DY778CropRect;

@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778DrawReminderPolicy.h"
 #include <math.h>
 static NSString *DRText(id value,NSUInteger limit) { return [value isKindOfClass:NSString.class] && [value length]<=limit ? value : @""; }

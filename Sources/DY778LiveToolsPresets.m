@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778LiveToolsPresets.h"
 
 NSUInteger DY778LiveToolsNextIndex(DY778LiveSendMode mode, NSUInteger count, NSUInteger previous, NSUInteger draw) {

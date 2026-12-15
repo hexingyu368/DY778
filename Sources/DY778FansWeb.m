@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778FansWeb.h"
 #import "DY778FansPrivate.h"
 #import "DY778FansSigner.h"

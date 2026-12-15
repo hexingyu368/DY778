@@ -11,6 +11,7 @@
             <string>com.ss.iphone.ugc.Aweme</string>
             <string>com.ss.iphone.ugc.aweme.lite</string>
         </array>
+
         <key>Executables</key>
         <array>
             <string>Aweme</string>

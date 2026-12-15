@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778SeatAudienceModel.h"
 #import "DY778LivePreviewModel.h"
 #import "DY778LiveRoomContext.h"

@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778RadarStore.h"
 NS_ASSUME_NONNULL_BEGIN
 extern NSNotificationName const DY778RadarMonitorStatusChanged;

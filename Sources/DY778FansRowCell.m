@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778FansRowCell.h"
 #import "DY778FansPresentationModel.h"
 #import "DY778Avatar.h"

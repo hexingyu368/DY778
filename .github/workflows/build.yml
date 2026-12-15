@@ -1,5 +1,6 @@
 name: Build DY778
 
+# 仅在手动触发时打包。
 on:
   workflow_dispatch:
 

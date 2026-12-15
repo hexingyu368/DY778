@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778ConfirmPrompt.h"
 
 static __weak DY778ConfirmPrompt *DY778ConfirmVisiblePrompt;

@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import <Foundation/Foundation.h>
 NS_ASSUME_NONNULL_BEGIN
 extern NSString *const DY778RadarVersion;

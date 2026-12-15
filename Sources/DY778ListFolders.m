@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778ListFolders.h"
 #import "DY778ListNative.h"
 #import "DY778ListClear.h"

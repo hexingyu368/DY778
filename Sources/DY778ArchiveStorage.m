@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778ArchiveStorage.h"
 
 NSURL *DY778PrepareArchiveDirectory(NSURL *support, NSString *component, NSError **error) {

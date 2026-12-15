@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import <UIKit/UIKit.h>
 
 NSArray<NSString *> *DY778CommentToolbarOrder(void);

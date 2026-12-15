@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778DrawReminder.h"
 #import "DY778DrawReminderPolicy.h"
 #import "DY778Core.h"

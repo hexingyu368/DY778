@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 // 必要的组件声明也已内嵌在分发的库中。
 __attribute__((used, visibility("hidden"))) const char DY778ComponentNotices[] =
 "DY778 incorporated components\n"

@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #ifndef DY778_LA_PANEL_POLICY_H
 #define DY778_LA_PANEL_POLICY_H
 #include <math.h>

@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778ConfirmCore.h"
 #import "DY778ConfirmPrompt.h"
 #import "DY778CommentBridge.h"

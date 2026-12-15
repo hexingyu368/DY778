@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778FansUI.h"
 #import "DY778FansLevelBadge.h"
 #import "DY778Enhancements.h"

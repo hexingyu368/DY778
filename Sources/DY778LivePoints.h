@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import <UIKit/UIKit.h>
 void DY778LivePointsBind(UIViewController *host,NSString *room);
 void DY778LivePointsUnbind(UIViewController *host);

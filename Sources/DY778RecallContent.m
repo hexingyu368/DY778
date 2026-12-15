@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778RecallContent.h"
 #import "DY778ArchivePolicy.h"
 #import <objc/runtime.h>

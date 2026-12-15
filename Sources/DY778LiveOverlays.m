@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778LiveOverlays.h"
 #import "DY778LiveOverlayPolicy.h"
 #import "DY778LiveTools.h"

@@ -2,8 +2,8 @@ Package: com.dy778.douyin
 Name: DY778
 Version: 1.1-7
 Architecture: iphoneos-arm64
-Description: DY778 · 消息留存、特别关注、直播信息、直播间工具、星牌查询、操作确认与播放增强。适配抖音 39.9.0。
 Maintainer: DY778
 Author: DY778
 Section: Tweaks
 Depends: firmware (>= 14.0)
+Description: DY778 · 消息留存、特别关注、直播信息、直播间工具、星牌查询、操作确认与播放增强。适配抖音 39.9.0。

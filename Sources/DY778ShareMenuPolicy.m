@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778ShareMenuPolicy.h"
 static id DY778ShareMenuRead(id object,NSString *key) {
     @try { return [object isKindOfClass:NSDictionary.class] ? object[key] : [object valueForKey:key]; }

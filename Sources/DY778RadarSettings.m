@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778RadarUI.h"
 #import "DY778RadarNetwork.h"
 #import "DY778RadarPolicy.h"

@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778ToastQueue.h"
 @implementation DY778ToastQueue
 - (instancetype)init { if ((self=[super init])) _pending=[NSMutableArray new]; return self; }

@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778RadarNetwork.h"
 
 void DY778LiveRequestChecked(NSString *url, NSString *method, NSDictionary *parameters, NSString *owner, DY778RadarIsCurrent guard, DY778RadarReply completion);

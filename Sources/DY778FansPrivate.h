@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #pragma once
 typedef NS_ENUM(NSUInteger,DY778FansPrivateKey) {
     DY778FansLiveOrigin,

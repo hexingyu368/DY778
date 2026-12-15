@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778Enhancements.h"
 #import "DY778Recall.h"
 #import "DY778EditHistory.h"

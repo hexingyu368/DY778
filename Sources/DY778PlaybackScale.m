@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778PlaybackScale.h"
 #import "DY778Core.h"
 #import <math.h>

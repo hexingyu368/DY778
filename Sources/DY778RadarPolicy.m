@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #include "DY778RadarPolicy.h"
 #include <math.h>
 #include <string.h>

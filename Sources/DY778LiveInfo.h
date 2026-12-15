@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778Enhancements.h"
 #import "DY778LiveInfoPolicy.h"
 FOUNDATION_EXPORT NSString *DY778LiveRoomIdentifier(id room);

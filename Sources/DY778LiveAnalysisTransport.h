@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import <Foundation/Foundation.h>
 typedef void (^DY778LAReply)(NSDictionary *value,NSError *error);
 @interface DY778LAClient : NSObject

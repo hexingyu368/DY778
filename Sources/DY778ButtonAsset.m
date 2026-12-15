@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778ButtonAsset.h"
 #import "DY778Core.h"
 #import "DY778LiveEntryAppearance.h"

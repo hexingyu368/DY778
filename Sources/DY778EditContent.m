@@ -1,3 +1,4 @@
+// 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778EditContent.h"
 #import "DY778EditPolicy.h"
 #import "DY778RecallContent.h"
