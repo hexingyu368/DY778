@@ -1,0 +1,29 @@
+{
+  "code": 200,
+  "data": {
+    "title": "沿着海边慢慢走",
+    "authorname": "示例作者",
+    "author_avatar_url": "https://media.example.com/avatar.jpg",
+    "create_time": "2026-11-29 12:30",
+    "ip_location": "浙江 杭州",
+    "music_name": "海边原声",
+    "music_url": "https://media.example.com/music.mp3",
+    "play_count_fuzzy": "1.2万",
+    "play_count_exact": 12345,
+    "aweme_id": "demo-gallery-001",
+    "media_type": "image",
+    "url": "https://media.example.com/photo-1.jpg",
+    "images": [
+      {
+        "url": "https://media.example.com/photo-1.jpg",
+        "level": "第1张图片",
+        "size": "1.2 MB"
+      },
+      {
+        "url": "https://media.example.com/photo-2.jpg",
+        "level": "第2张图片",
+        "size": "980 KB"
+      }
+    ]
+  }
+}

@@ -1,0 +1,3 @@
+#import <UIKit/UIKit.h>
+FOUNDATION_EXPORT void DY778InstallShareParser(void);
+FOUNDATION_EXPORT UIViewController *DY778ShareTextEditorController(NSString *key);

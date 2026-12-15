@@ -234,11 +234,8 @@ __attribute__((used, visibility("hidden"))) const char DY778ComponentNotices[] =
 "Copyright AngelToms\n"
 "SPDX-License-Identifier: Apache-2.0\n"
 "\n"
-"sm3.js and utils.js were recovered from base.apk.1 assets.\n"
+"sm3.js and utils.js include material derived from application assets.\n"
 "Upstream: https://github.com/ylcangel/douyin_sign (a_bogus directory).\n"
-"The APK's versions are retained as build inputs; no application server code is copied.\n"
-"Changes in src/vendor/abogus.js: script globals localized to each function call,\n"
-"explicit User-Agent input, no eval, debug logging disabled.\n"
-"APK SHA-256: 09fb98edbfef8852a8b01c24f6b2931ecb90827c31aa509cd7bbc4c5016df19d\n"
+"The bundled implementation is adapted for local use and embeds through JavaScriptCore.\n"
 "\n"
 "Embedded in the iOS plugin through JavaScriptCore; original algorithm unchanged.\n";

@@ -15,7 +15,7 @@ void DY778RadarSheet(UIViewController *presenter, NSString *title, NSArray<NSStr
 void DY778RadarCopy(UIViewController *presenter, NSString *text);
 void DY778RadarCopySignature(UIViewController *presenter, id signature);
 void DY778RadarOpenVideo(UIViewController *presenter, NSString *videoID);
-void DY778RadarOpenSettings(void);
+void DY778RadarOpenSettings(UIViewController *source);
 @interface DY778RadarTableController : UITableViewController
 - (void)refresh;
 - (void)updateTheme;

@@ -1,6 +1,7 @@
 #import "DY778RecallNotifications.h"
 #import "DY778Recall.h"
 #import "DY778EditHistory.h"
+#import "DY778LiveAnalysisSession.h"
 #import <UserNotifications/UserNotifications.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <QuartzCore/QuartzCore.h>
@@ -304,8 +305,12 @@ static void DY778InstallRecallAccountHook(void) {
     if (signature.numberOfArguments != 3 || signature.methodReturnType[0] != 'v' || !strchr("Bc", [signature getArgumentTypeAtIndex:2][0])) return;
     IMP original = method_getImplementation(method), previous = NULL;
     IMP replacement = imp_implementationWithBlock(^(id owner, BOOL switching) {
+        if (switching) DY778LAAccountTransition(YES);
         ((void (*)(id, SEL, BOOL))original)(owner, selector, switching);
-        dispatch_async(dispatch_get_main_queue(), ^{ DY778NoticeAccountTransition = switching; DY778ClearMessageNotifications(switching, nil); });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            DY778NoticeAccountTransition = switching; DY778ClearMessageNotifications(switching, nil);
+            if (!switching) DY778LAAccountTransition(NO);
+        });
     });
     installed = DY778Hook(cls, selector, replacement, &previous); if (!installed) imp_removeBlock(replacement);
 }

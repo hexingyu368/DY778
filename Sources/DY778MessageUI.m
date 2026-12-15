@@ -14,6 +14,7 @@ static char kDY778CellStateKey, kDY778HeaderStateKey;
 static NSUInteger DY778DecorationGeneration = 1;
 static NSMutableSet<NSString *> *DY778InstalledUIHooks;
 static void DY778UpdateOfficialHeader(id header);
+static void DY778QueueCellUpdate(UITableViewCell *cell);
 static void DY778QueueNativeTableRefresh(UIViewController *controller);
 @class DY778CellDecorationState;
 static BOOL DY778MessageAllowsBubbleTint(UITableViewCell *cell);
@@ -21,16 +22,25 @@ static UIColor *DY778TintColor(NSString *key);
 static void DY778RestorePlainBubble(DY778CellDecorationState *state);
 static NSTimeInterval DY778NormalizedTimestamp(double value) {
     if (!isfinite(value) || value <= 0) return 0;
-    if (value > 100000000000.0) value /= 1000.0;
+    for (unsigned i=0;i<3 && value>100000000000.0;i++) value/=1000.0;
     if (value > 4133980800.0) return 0;
     return value;
 }
 static NSTimeInterval DY778TimestampForMessage(id message) {
-    id value = DY778Read(message, @"createdAt");
-    if ([value isKindOfClass:NSDate.class]) return DY778NormalizedTimestamp([value timeIntervalSince1970]);
-    if ([value respondsToSelector:@selector(doubleValue)]) return DY778NormalizedTimestamp([value doubleValue]);
-    value = DY778Read(message, @"createTime");
-    return [value respondsToSelector:@selector(doubleValue)] ? DY778NormalizedTimestamp([value doubleValue]) : 0;
+    if (!message) return 0;
+    for (NSString *key in @[@"serverCreatedAt", @"createdAt", @"createTime", @"clientCreatedAt", @"localCreatedAt", @"create_time", @"sendTime", @"timestamp"]) {
+        id value = DY778Read(message, key);
+        double seconds = 0;
+        if ([value isKindOfClass:NSDate.class]) seconds = [value timeIntervalSince1970];
+        else if ([value isKindOfClass:NSNumber.class] && [value class] != [@(YES) class]) seconds = [value doubleValue];
+        else if ([value isKindOfClass:NSString.class]) {
+            NSScanner *scanner = [NSScanner scannerWithString:value];
+            if (![scanner scanDouble:&seconds] || !scanner.isAtEnd) continue;
+        } else continue;
+        NSTimeInterval stamp = DY778NormalizedTimestamp(seconds);
+        if (stamp > 0) return stamp;
+    }
+    return 0;
 }
 static NSString *DY778ConversationForMessage(id message) {
     NSString *value = DY778Identifier(DY778Read(message, @"belongingConversationIdentifier"));
@@ -42,15 +52,84 @@ static NSString *DY778MessageKey(id message, NSString *account, NSString *conver
     if (!identifier.length) identifier = DY778Identifier(DY778Read(message, @"serverMessageID"));
     return [NSString stringWithFormat:@"%@|%@|%@", account ?: @"", conversation ?: @"", identifier ?: @""];
 }
-static id DY778MessageForViewModel(id model) { return DY778Read(model, @"iesMessage") ?: DY778Read(model, @"message"); }
-static id DY778ViewModelForCell(UITableViewCell *cell) {
-    return DY778Read(DY778Read(cell, @"currentContext"), @"messageViewModel") ?: DY778Read(cell, @"viewModel");
+static id DY778MessageForViewModel(id model) {
+    return DY778Read(model,@"iesMessage") ?: DY778Read(model,@"message") ?: DY778Read(DY778Read(model,@"componentContext"),@"message");
 }
-static id DY778MessageForCell(UITableViewCell *cell) { return DY778MessageForViewModel(DY778ViewModelForCell(cell)) ?: DY778Read(cell, @"message"); }
-static BOOL DY778MessageIsMine(id message, NSString *account) {
+static id DY778ViewModelForCell(UITableViewCell *cell) {
+    return DY778Read(DY778Read(cell, @"currentContext"), @"messageViewModel") ?: DY778Read(cell, @"viewModel") ?: DY778Read(cell,@"messageViewModel");
+}
+static id DY778MessageForCell(UITableViewCell *cell) {
+    return DY778MessageForViewModel(DY778ViewModelForCell(cell)) ?: DY778Read(DY778Read(cell,@"currentContext"),@"message") ?: DY778Read(cell,@"message");
+}
+static NSNumber *DY778MessageDirection(id message, NSString *account) {
+    if (!message) return nil;
     NSString *sender = DY778Identifier(DY778Read(message, @"sender"));
     if (!sender.length) sender = DY778Identifier(DY778Read(message, @"fromUid"));
-    return account.length && sender.length && [account isEqualToString:sender];
+    if (account.length && sender.length) return @([account isEqualToString:sender]);
+    for (NSString *key in @[@"isOutgoing",@"isFromMe",@"isSelfSend"]) {
+        id flag = DY778Read(message, key);
+        if ([flag isKindOfClass:NSNumber.class]) return @([flag boolValue]);
+    }
+    return nil;
+}
+
+static BOOL DY778ClockExcludedName(NSString *name) {
+    if (![name isKindOfClass:NSString.class] || !name.length) return NO;
+    static NSSet *types;
+    if (!types) types=[NSSet setWithArray:@[@"AWEIMSystemMessageTableViewCell", @"AWEIMNoticeMessageViewModel",
+        @"AWEIMNoticeMessage", @"AWEIMStrongNoticeMessage", @"AWEIMDividingLineMessage", @"AWEIMRecallMessage",
+        @"AWEIMCustomerServiceNoticeTipMessageViewModel", @"AWEIMCustomerServiceNoticeTipMessage",
+        @"AWEIMGroupNoticeMessage", @"AWEIMGroupNoticeModifyMessage", @"AWEIMFansGroupNoticeTipMessage",
+        @"AWEIMFansGroupWelcomeMessage", @"AWEIMNonUserOneCardMessage", @"AWEIMLocalPromptCreateFansGroupCardMessage",
+        @"AWEIMEnterpriseServiceEvaluateMessage", @"AWEIMEnterpriseContentEvaluateMessage",
+        @"AWEECOMIMRatingMsgModel", @"AWEECOMIMRatingMsgCell", @"AWEECOMIMSystemMsgModel", @"AWEECOMIMSystemMsgCell",
+        @"AWEECOMIMSystemNotifyMsgModel", @"AWEECOMIMSystemNotifyMsgCell", @"AWEECOMIMInteractiveSystemMsgModel",
+        @"AWEECOMIMInteractiveSystemMsgCell", @"LSIMMessageEvaluateCellVM", @"LSIMMessageEvaluateCellView",
+        @"LSIMMessageSystemCellVM", @"LSIMMessageSystemCellView"]];
+    if ([types containsObject:name]) return YES;
+
+    for (NSString *prefix in @[@"AWEIMEnterpriseServiceEvaluate", @"AWEIMEnterpriseContentEvaluate",
+        @"AWEEnterpriseServiceEvaluate", @"AWEEnterpriseContentEvaluate", @"AWEECOMIMRating",
+        @"AWEIMCustomerServiceNoticeTip", @"AWEIMMessageNotice", @"AWEIMMessageNewStyleNotice",
+        @"AWEIMNonUserOneCard", @"AWEIMSystemMessage", @"IESIMDividingLine", @"IESIMThreadDividingLine"])
+        if ([name hasPrefix:prefix]) return YES;
+    return NO;
+}
+static BOOL DY778ClockExcludedType(id object) {
+    if (!object) return NO;
+    for (Class cls=[object class]; cls && cls!=NSObject.class; cls=[cls superclass])
+        if (DY778ClockExcludedName(NSStringFromClass(cls))) return YES;
+    return DY778ClockExcludedName(DY778Read(object,@"contentComponentName"));
+}
+static BOOL DY778ClockAllowsRow(id model,id message,UITableViewCell *cell) {
+    id context=DY778Read(cell,@"currentContext");
+    id presentation=DY778Read(model,@"message");
+    id components=DY778Read(model,@"componentContext");
+
+    id candidates[]={model,message,presentation,DY778Read(model,@"iesMessage"),
+        DY778Read(components,@"message"),DY778Read(cell,@"message"),DY778Read(context,@"message"),
+        DY778Read(cell,@"cellModel"),DY778Read(cell,@"cellVM"),cell,
+        DY778Read(cell,@"visibleContentView"),DY778Read(cell,@"contentTargetView")};
+    Class nativeMessage=NSClassFromString(@"AWEIMMessage");
+    BOOL generated=NO;
+    for (NSUInteger i=0;i<sizeof(candidates)/sizeof(candidates[0]);i++) {
+        id object=candidates[i]; if (!object) continue;
+        BOOL duplicate=NO;
+        for (NSUInteger j=0;j<i;j++) if (candidates[j]==object) { duplicate=YES; break; }
+        if (duplicate) continue;
+        if (DY778ClockExcludedType(object)) return NO;
+        for (NSString *key in @[@"isSystemType",@"isSystemMessage"]) {
+            id flag=DY778Read(object,key);
+            if ([flag isKindOfClass:NSNumber.class] && [flag boolValue]) return NO;
+        }
+        if (nativeMessage && [object isKindOfClass:nativeMessage]) {
+            id flag=DY778Read(object,@"userGenerated");
+            if (![flag isKindOfClass:NSNumber.class] || ![flag boolValue]) return NO;
+            generated=YES;
+        }
+    }
+
+    return generated;
 }
 static UIFont *DY778TimeFont(void) {
     double value = DY778Number(@"time.fontSize");
@@ -164,7 +243,7 @@ static void DY778ConfigureTime(UILabel *label, NSString *text) {
     label.font = DY778TimeFont();
     label.textAlignment = NSTextAlignmentCenter;
     label.textColor = DY778ReadableTimeColor();
-    label.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    label.lineBreakMode = NSLineBreakByTruncatingMiddle; label.adjustsFontSizeToFitWidth=YES; label.minimumScaleFactor=.72;
     label.layer.cornerRadius = 7;
     label.layer.masksToBounds = YES;
     label.backgroundColor = DY778Bool(@"time.background") ? [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traits) {
@@ -224,14 +303,14 @@ static void DY778ConfigureEdit(UIButton *badge, NSUInteger changes) {
 @property(nonatomic, copy) NSString *messageKey;
 @property(nonatomic, copy) NSString *conversationID;
 @property(nonatomic) NSTimeInterval timestamp;
-@property(nonatomic) BOOL outgoing;
+@property(nonatomic) BOOL outgoing, directionKnown;
 @property(nonatomic, strong) UILabel *timeLabel;
 @property(nonatomic, strong) DY778RecallBadge *recallBadge;
 @property(nonatomic, strong) DY778EditBadge *editBadge;
 @property(nonatomic, strong) DY778RecallCoverView *coverFallback;
 @property(nonatomic, strong) UIImageView *authorFallback;
 @property(nonatomic, weak) UIView *bubbleView;
-@property(nonatomic, weak) UIView *messageContentView;
+@property(nonatomic, weak) UIView *messageContentView,*timeAnchorView;
 @property(nonatomic) NSUInteger geometryGeneration;
 @property(nonatomic, weak) UIView *tintedView;
 @property(nonatomic, strong) UIImage *originalBubbleImage;
@@ -248,6 +327,8 @@ static void DY778ConfigureEdit(UIButton *badge, NSUInteger changes) {
 @property(nonatomic) NSUInteger appearanceGeneration;
 @property(nonatomic, copy) NSString *styleKey;
 @property(nonatomic) NSUInteger layoutDepth;
+@property(nonatomic) BOOL hasClockInset;
+@property(nonatomic) CGRect unmodifiedContentFrame, insetContentFrame;
 @property(nonatomic) BOOL queued;
 @property(nonatomic) BOOL updating;
 @property(nonatomic) BOOL recalled;
@@ -457,7 +538,7 @@ static UIColor *DY778PlainBubbleReferenceColor(UITableViewCell *cell, BOOL outgo
     for (UITableViewCell *other in table.visibleCells) {
         if (other == cell || !DY778MessageAllowsBubbleTint(other)) continue;
         NSDictionary *record = DY778RecallRecordForMessage(DY778MessageForCell(other));
-        BOOL otherOutgoing = [record[@"sender"] length] ? [record[@"sender"] isEqualToString:record[@"account"]] : DY778MessageIsMine(DY778MessageForCell(other),DY778CurrentAccountID());
+        BOOL otherOutgoing = [record[@"sender"] length] ? [record[@"sender"] isEqualToString:record[@"account"]] : [DY778MessageDirection(DY778MessageForCell(other),DY778CurrentAccountID()) boolValue];
         if (otherOutgoing != outgoing) continue;
         UIView *root = other.contentView; NSMutableArray<UIView *> *pending = [NSMutableArray arrayWithObject:root]; BOOL hasSkin = NO;
         for (NSUInteger visited=0; pending.count && visited<128; visited++) {
@@ -627,6 +708,41 @@ static CGRect DY778BubbleRect(UITableViewCell *cell, UIView *bubble, UIView *con
     rect = ((CGRect (*)(id, SEL))objc_msgSend)(cell, selector);
     return DY778ValidRect(rect) ? rect : CGRectNull;
 }
+
+static BOOL DY778TimeAccessory(NSString *name) {
+    for (NSString *part in @[@"Avatar",@"Portrait",@"Nickname",@"NameLabel",@"Quote",@"Reference",@"ReplyCard",@"ReplyDetail",@"ReplyButton",@"QuickReply",@"RepliedMessage",@"RefMessage",@"Header",@"Footer",@"TimeLabel",@"ReadStatus"])
+        if ([name containsString:part]) return YES;
+    return NO;
+}
+static void DY778TimeAnchorInTree(UIView *v, UITableViewCell *cell, DY778CellDecorationState *state, unsigned depth,
+    NSUInteger *budget, NSInteger *bestScore, UIView **best) {
+    if (!v || depth>12 || !*budget || v.hidden || v.alpha<.01 || DY778IsOwnDecoration(v,state)) return;
+    --*budget; NSString *name=NSStringFromClass(v.class);
+    if (DY778TimeAccessory(name) || [name hasPrefix:@"DY778"]) return;
+    NSInteger score=0;
+    if ([name isEqual:@"AWEIMShapeView"] || [name containsString:@"MessageBubbleGradient"]) score=160;
+    else if ([name containsString:@"TextContent"] || [name containsString:@"RichText"]) score=145;
+    else if ([name containsString:@"Sticker"] || [name containsString:@"Emoticon"] || [name containsString:@"Emoji"] || [name containsString:@"Giphy"]) score=140;
+    else if (DY778BubbleScore(v)>0) score=100;
+    else if ([v isKindOfClass:UIImageView.class] && ((UIImageView *)v).image && v.bounds.size.height>=25) score=35;
+    else if ([v isKindOfClass:UILabel.class] && [(UILabel *)v text].length) score=20;
+    if (score>0 && score>=*bestScore) {
+        UIView *candidate=DY778ActualBubbleView(v,cell);
+
+        if (!candidate && score>=80 && DY778DisplayedInCell(v,cell)) {
+            CGRect wide=[v convertRect:v.bounds toView:cell];
+            if (DY778ValidRect(wide) && wide.size.width<=cell.bounds.size.width+.5 && CGRectIntersectsRect(cell.bounds,wide)) candidate=v;
+        }
+        if (candidate) {
+            CGRect frame=[candidate convertRect:candidate.bounds toView:cell];
+            if (score<=35 && (CGRectGetMidX(frame)<40 || CGRectGetMidX(frame)>CGRectGetMaxX(cell.bounds)-40)) candidate=nil;
+            if (candidate && (score>*bestScore || !*best || CGRectGetMinY(frame)<CGRectGetMinY([*best convertRect:(*best).bounds toView:cell]))) {
+                *bestScore=score; *best=candidate;
+            }
+        }
+    }
+    for (UIView *child in v.subviews) DY778TimeAnchorInTree(child,cell,state,depth+1,budget,bestScore,best);
+}
 static CGRect DY778VisibleObstacleBounds(UIView *view) {
     UIColor *background = view.backgroundColor;
     BOOL filled = background && CGColorGetAlpha(background.CGColor) > .01;
@@ -649,11 +765,11 @@ static void DY778CollectObstacles(UIView *view, UITableViewCell *cell, UIView *b
     NSUInteger depth, NSUInteger *budget, DY778LayoutRect *rects, size_t *count) {
     if (!view || depth > 8 || !*budget || *count >= 128 || view.hidden || view.alpha < .01 || DY778IsOwnDecoration(view, state)) return;
     (*budget)--;
-    if (view == bubble || view == content) return;
+    if (view == bubble) return;
     NSString *name = NSStringFromClass(view.class);
     BOOL ornament = [name containsString:@"Separator"] || [name containsString:@"Background"] || [name containsString:@"Highlight"] || [name containsString:@"Selection"];
     BOOL container = (bubble && [bubble isDescendantOfView:view]) || (content && [content isDescendantOfView:view]);
-    BOOL paint = [view isKindOfClass:UILabel.class] || [view isKindOfClass:UIImageView.class] || [view isKindOfClass:UIControl.class] || [name containsString:@"Label"] || [name containsString:@"Avatar"];
+    BOOL paint = DY778TimeAccessory(name) || [view isKindOfClass:UILabel.class] || [view isKindOfClass:UIImageView.class] || [view isKindOfClass:UIControl.class] || [name containsString:@"Label"] || [name containsString:@"Avatar"];
     if (view != cell.contentView && paint && !ornament && !container) {
         CGRect local = DY778VisibleObstacleBounds(view);
         if (!CGRectIsNull(local) && !CGRectIsEmpty(local)) {
@@ -750,35 +866,178 @@ static UIUserInterfaceStyle DY778ChatStyle(UIView *view) {
     }
     return view.window.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
 }
+static char DY778ClockMetricKey, DY778ClockHeightPendingKey, DY778ClockDesiredKey, DY778ClockAppliedKey;
+static BOOL DY778ClockTableNeedsLayout(id table, NSString *key, BOOL enabled) {
+    NSString *applied=objc_getAssociatedObject(table,&DY778ClockAppliedKey);
+    objc_setAssociatedObject(table,&DY778ClockDesiredKey,key,OBJC_ASSOCIATION_COPY_NONATOMIC);
+    if (!enabled && !applied) return NO;
+    return ![applied isEqual:key];
+}
+@interface DY778ClockMetric : NSObject
+@property(nonatomic) CGFloat nativeHeight, width, lane;
+@property(nonatomic) BOOL needsSideFallback;
+@property(nonatomic,weak) id excludedBinding;
+@property(nonatomic,copy) NSString *layoutKey;
+@end
+@implementation DY778ClockMetric @end
+static DY778ClockMetric *DY778MetricForModel(id model, BOOL create) {
+    if (!model) return nil;
+    DY778ClockMetric *metric=objc_getAssociatedObject(model,&DY778ClockMetricKey);
+    if (!metric && create) { metric=[DY778ClockMetric new]; objc_setAssociatedObject(model,&DY778ClockMetricKey,metric,OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    return metric;
+}
+static id DY778ListModelAtPath(UIViewController *controller, NSIndexPath *path) {
+    id list=DY778Read(controller,@"listViewModel"); SEL sel=NSSelectorFromString(@"messageViewModelAtIndexPath:");
+    if (!path || !DY778Signature([list class],sel,"@",3)) return nil;
+    return ((id (*)(id,SEL,id))objc_msgSend)(list,sel,path);
+}
+static CGFloat DY778LaneHeight(void) { return ceil(DY778TimeFont().lineHeight)+10; }
+
+static BOOL DY778ClockWideMessage(id model,id message,CGFloat tableWidth) {
+    id presentation=DY778Read(model,@"message") ?: DY778Read(DY778Read(model,@"componentContext"),@"message") ?: message;
+    id value=DY778Read(presentation,@"messageSize");
+    if (![value isKindOfClass:NSValue.class] || strcmp([value objCType],@encode(CGSize))!=0 || !isfinite(tableWidth) || tableWidth<=0) return NO;
+    CGSize size=CGSizeZero; [value getValue:&size];
+    if (!isfinite(size.width) || size.width<=0) return NO;
+    NSTimeInterval timestamp=DY778TimestampForMessage(message);
+    if (!timestamp) timestamp=DY778TimestampForMessage(model);
+    if (!timestamp) return NO;
+    NSString *text=DY778FormatMessageTime(timestamp);
+    CGFloat clockWidth=MIN(200,ceil([text sizeWithAttributes:@{NSFontAttributeName:DY778TimeFont()}].width)+10);
+    CGFloat gutter=MIN(52,tableWidth*.13);
+    return size.width+gutter+clockWidth+9>tableWidth;
+}
+static CGFloat (*DY778OriginalRowHeight)(id,SEL,UITableView *,NSIndexPath *);
+static CGFloat DY778ChatRowHeight(UIViewController *controller,SEL cmd,UITableView *table,NSIndexPath *path) {
+    CGFloat native=DY778OriginalRowHeight(controller,cmd,table,path);
+    if (!DY778Bool(@"time.enabled") || !isfinite(native) || native<=0) return native;
+    id model=DY778ListModelAtPath(controller,path);
+    id message=DY778MessageForViewModel(model);
+    if (!model || (!message && !DY778TimestampForMessage(model))) return native;
+    DY778ClockMetric *metric=DY778MetricForModel(model,YES);
+    if (metric.excludedBinding==(message ?: model) || !DY778ClockAllowsRow(model,message,nil)) {
+        metric.lane=0;
+        metric.needsSideFallback=NO;
+        return native;
+    }
+    NSString *key=objc_getAssociatedObject(table,&DY778ClockDesiredKey);
+    if (fabs(metric.width-table.bounds.size.width)>.5 || !(metric.layoutKey==key || [metric.layoutKey isEqual:key])) metric.needsSideFallback=NO;
+    metric.layoutKey=key;
+    metric.width=table.bounds.size.width; metric.nativeHeight=native;
+    metric.lane=DY778PreferredPosition(@"time.position")!=DY778LayoutRight || metric.needsSideFallback || DY778ClockWideMessage(model,message,table.bounds.size.width) ? DY778LaneHeight() : 0;
+    return native+metric.lane;
+}
+
+static void DY778RemeasureClockRows(UIViewController *controller) {
+    UITableView *list=DY778Read(controller,@"tableView");
+    if (![list isKindOfClass:UITableView.class] || !list.window || objc_getAssociatedObject(list,&DY778ClockHeightPendingKey)) return;
+    objc_setAssociatedObject(list,&DY778ClockHeightPendingKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak UIViewController *owner=controller; __weak UITableView *target=list;
+    dispatch_async(dispatch_get_main_queue(),^{
+        UITableView *table=target; if (!table) return;
+        UIViewController *vc=owner;
+        if (table.window && vc && DY778Read(vc,@"tableView")==table && table.hasUncommittedUpdates) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,150*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                if (!target) return;
+                objc_setAssociatedObject(target,&DY778ClockHeightPendingKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                if (DY778Read(owner,@"tableView")==target) DY778RemeasureClockRows(owner);
+            }); return;
+        }
+        objc_setAssociatedObject(table,&DY778ClockHeightPendingKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (!table.window || !vc || DY778Read(vc,@"tableView")!=table) return;
+        NSString *layoutKey=objc_getAssociatedObject(table,&DY778ClockDesiredKey);
+        NSIndexPath *anchor=table.indexPathsForVisibleRows.firstObject;
+        CGFloat dy=anchor ? table.contentOffset.y-CGRectGetMinY([table rectForRowAtIndexPath:anchor]) : 0;
+        [UIView performWithoutAnimation:^{
+            [table beginUpdates]; [table endUpdates]; [table layoutIfNeeded];
+            objc_setAssociatedObject(table,&DY778ClockAppliedKey,layoutKey,OBJC_ASSOCIATION_COPY_NONATOMIC);
+            if (!table.isDragging && !table.isDecelerating && anchor && anchor.section<table.numberOfSections && anchor.row<[table numberOfRowsInSection:anchor.section]) {
+                CGFloat low=-table.adjustedContentInset.top, high=MAX(low,table.contentSize.height-table.bounds.size.height+table.adjustedContentInset.bottom);
+                CGPoint offset=table.contentOffset; offset.y=MIN(high,MAX(low,CGRectGetMinY([table rectForRowAtIndexPath:anchor])+dy)); table.contentOffset=offset;
+            }
+            for (UITableViewCell *row in table.visibleCells) DY778QueueCellUpdate(row);
+        }];
+    });
+}
+static void DY778RestoreClockInset(UITableViewCell *cell,DY778CellDecorationState *state) {
+    if (!state.hasClockInset) return;
+    if (CGRectEqualToRect(cell.contentView.frame,state.insetContentFrame)) cell.contentView.frame=state.unmodifiedContentFrame;
+    state.hasClockInset=NO;
+}
+static BOOL DY778SetClockInset(UITableViewCell *cell,DY778CellDecorationState *state,DY778ClockMetric *metric,BOOL show,BOOL above) {
+    CGFloat lane=metric.lane;
+    if (!show || !isfinite(lane+metric.nativeHeight+cell.bounds.size.height) || lane<=0 || metric.nativeHeight<=0 || fabs(cell.bounds.size.height-metric.nativeHeight-lane)>1.5) { DY778RestoreClockInset(cell,state); return NO; }
+    CGRect actual=cell.contentView.frame;
+    if (!state.hasClockInset || !CGRectEqualToRect(actual,state.insetContentFrame)) state.unmodifiedContentFrame=actual;
+    CGRect target=state.unmodifiedContentFrame; target.size.height=MIN(target.size.height,MAX(1,metric.nativeHeight-(CGRectGetMinY(target)-CGRectGetMinY(cell.bounds))));
+    if (above) target.origin.y+=lane;
+    state.insetContentFrame=target; state.hasClockInset=YES;
+    if (!CGRectEqualToRect(actual,target)) { cell.contentView.frame=target; [cell.contentView layoutIfNeeded]; }
+    return YES;
+}
+static id DY778DisplayedMessageModel(UITableViewCell *cell, UIViewController *controller) {
+    UITableView *table=DY778Read(controller,@"tableView");
+    if (![table isKindOfClass:UITableView.class]) return nil;
+    NSIndexPath *path=[table indexPathForCell:cell]; if (!path || [table cellForRowAtIndexPath:path]!=cell) return nil;
+    return DY778ListModelAtPath(controller,path);
+}
+static void DY778ResetMessageBinding(DY778CellDecorationState *state) {
+    if (!state) return;
+    DY778HideCellDecorations(state);
+    DY778ClearNativeMediaFallback(state);
+    state.message = nil; state.observedMessage = nil;
+    state.messageKey = nil; state.conversationID = nil; state.styleKey = nil;
+    state.timestamp = 0; state.outgoing = NO; state.directionKnown = NO;
+    state.recalled = NO; state.available = NO;
+    state.appearanceGeneration = 0; state.geometryGeneration = 0;
+    state.timeAnchorView = nil; state.bubbleView = nil; state.messageContentView = nil;
+}
 static void DY778UpdateCell(UITableViewCell *cell) {
     DY778CellDecorationState *state = DY778CellState(cell, NO);
     if (!NSThread.isMainThread || !state || state.updating || !state.controller || !cell.window) return;
     state.updating = YES;
     @try {
+        if (!DY778Bool(@"time.enabled")) DY778RestoreClockInset(cell,state);
         if (!DY778Bool(@"time.enabled") && !DY778Bool(@"recall.enabled") && !DY778Bool(@"edit.enabled")) { DY778HideCellDecorations(state); DY778ClearNativeMediaFallback(state); return; }
+        BOOL timeEnabled = DY778Bool(@"time.enabled");
+        id timeModel = DY778ViewModelForCell(cell);
         id message = DY778MessageForCell(cell);
-        if (!message) { DY778HideCellDecorations(state); DY778ClearNativeMediaFallback(state); return; }
-        BOOL bindingChanged = state.message != message;
+        if (!message && timeEnabled) {
+            timeModel = DY778DisplayedMessageModel(cell, state.controller) ?: timeModel;
+            message = DY778MessageForViewModel(timeModel);
+        }
+        id binding = message ?: (timeEnabled ? timeModel : nil);
+        if (!binding) { DY778RestoreClockInset(cell,state); DY778ResetMessageBinding(state); return; }
+        NSTimeInterval modelTime = message ? 0 : DY778TimestampForMessage(timeModel);
+
+        NSString *modelAccount = message ? nil : DY778CurrentAccountID();
+        NSNumber *modelDirection = message ? nil : DY778MessageDirection(timeModel, modelAccount);
+        BOOL modelChanged = !message && (state.timestamp != modelTime || state.outgoing != modelDirection.boolValue || state.directionKnown != (modelDirection != nil));
+        BOOL bindingChanged = state.message != binding || modelChanged;
         if (bindingChanged) {
-            DY778HideCellDecorations(state); DY778ClearNativeMediaFallback(state);
-            state.message = message; state.observedMessage = nil; state.appearanceGeneration = 0; state.geometryGeneration = 0; state.styleKey = nil;
+            DY778ResetMessageBinding(state);
+            state.message = binding;
             // 每次绑定在原生布局栈返回后只解析一次 SDK 元数据。
             // 之后所有几何计算都用这些普通值。
             NSDictionary *record = DY778RecallRecordForMessage(message);
-            NSString *account = record[@"account"] ?: DY778CurrentAccountID();
+            NSString *account = record[@"account"] ?: modelAccount ?: DY778CurrentAccountID();
             state.conversationID = record[@"conversation"] ?: DY778ConversationForMessage(message);
             state.messageKey = record[@"key"] ?: DY778MessageKey(message, account, state.conversationID);
             state.timestamp = DY778NormalizedTimestamp([record[@"createdAt"] doubleValue]);
-            if (!state.timestamp) state.timestamp = DY778TimestampForMessage(message);
-            state.outgoing = [record[@"sender"] length] ? [record[@"sender"] isEqualToString:account] : DY778MessageIsMine(message, account);
+            if (!state.timestamp) state.timestamp = message ? DY778TimestampForMessage(message) : modelTime;
+            NSNumber *direction = nil;
+            if ([record[@"sender"] length] && account.length) direction = @([record[@"sender"] isEqualToString:account]);
+            if (!direction) direction = message ? (DY778MessageDirection(message, account) ?: DY778MessageDirection(timeModel, account)) : modelDirection;
+            state.directionKnown = direction != nil;
+            state.outgoing = direction.boolValue;
         }
         if (!DY778Bool(@"recall.enabled") && !DY778Bool(@"edit.enabled")) state.observedMessage = nil;
-        else if (state.observedMessage != message) {
+        else if (message && state.observedMessage != message) {
             state.observedMessage = message;
             DY778ObserveMessage(message);
             DY778ObserveMessageContext(DY778ViewModelForCell(cell));
         }
-        BOOL recallEnabled = DY778RecallEnabledForMessage(message);
+        BOOL recallEnabled = message && DY778RecallEnabledForMessage(message);
         if (state.appearanceGeneration != DY778DecorationGeneration || bindingChanged) {
             state.appearanceGeneration = DY778DecorationGeneration;
             NSDictionary *record = DY778RecallRecordForMessage(message);
@@ -786,7 +1045,10 @@ static void DY778UpdateCell(UITableViewCell *cell) {
             if (updated) state.timestamp = updated;
             if ([record[@"conversation"] length]) state.conversationID = record[@"conversation"];
             if ([record[@"key"] length]) state.messageKey = record[@"key"];
-            if ([record[@"account"] length] && [record[@"sender"] length]) state.outgoing = [record[@"account"] isEqualToString:record[@"sender"]];
+            if ([record[@"account"] length] && [record[@"sender"] length]) {
+                state.directionKnown = YES;
+                state.outgoing = [record[@"account"] isEqualToString:record[@"sender"]];
+            }
             state.recalled = recallEnabled && !state.outgoing && DY778MessageWasRecalled(message);
             state.available = state.recalled && [record[@"available"] boolValue];
         }
@@ -797,19 +1059,41 @@ static void DY778UpdateCell(UITableViewCell *cell) {
             state.geometryGeneration = 0; DY778QueueNativeTableRefresh(state.controller); return;
         }
         DY778RepairNativeMedia(cell, state, recalled ? DY778RecallRecordForMessage(message) : nil);
-        BOOL showTime = DY778Bool(@"time.enabled") && state.timestamp > 0;
+        if (timeEnabled && message && !state.timestamp) {
+            state.timestamp = DY778TimestampForMessage(message);
+            if (!state.timestamp) state.timestamp = DY778TimestampForMessage(timeModel);
+        }
+        id heightModel=timeEnabled ? (DY778DisplayedMessageModel(cell,state.controller) ?: timeModel) : nil;
+        BOOL showTime = timeEnabled && state.timestamp > 0 && DY778ClockAllowsRow(timeModel,message,cell) &&
+            (heightModel==timeModel || DY778ClockAllowsRow(heightModel,DY778MessageForViewModel(heightModel),nil));
         BOOL showRecall = recalled && DY778Bool(@"recall.badge");
         NSDictionary *editRecord = DY778EditRecordForMessage(message);
         BOOL showEdit = !state.outgoing && DY778Bool(@"edit.badge") && editRecord != nil;
         NSString *tintKey = recalled && DY778Bool(@"recall.tintBubble") ? @"recall.bubbleColor" :
             (!state.outgoing && editRecord && DY778Bool(@"edit.tintBubble") ? @"edit.bubbleColor" : nil);
+        DY778ClockMetric *metric=DY778MetricForModel(heightModel,showTime);
+        if (!showTime) {
+            DY778RestoreClockInset(cell,state);
+            if (metric.lane>0) {
+                metric.excludedBinding=DY778MessageForViewModel(heightModel) ?: heightModel;
+                metric.lane=0;
+                DY778RemeasureClockRows(state.controller);
+            }
+        } else if (metric.excludedBinding) {
+            metric.excludedBinding=nil;
+            DY778RemeasureClockRows(state.controller);
+        }
         if (!showTime && !showRecall && !showEdit && !tintKey && !plainSkinEnabled) { DY778HideCellDecorations(state); return; }
-        if ([DY778Read(cell, @"isMultiselect") boolValue] || [DY778Read(state.controller, @"isMultiselect") boolValue]) { DY778HideCellDecorations(state); return; }
+        if ([DY778Read(cell, @"isMultiselect") boolValue] || [DY778Read(state.controller, @"isMultiselect") boolValue]) { DY778HideCellDecorations(state); if (!showTime) return;
+            showRecall=NO; showEdit=NO; tintKey=nil; plainSkinEnabled=NO;
+        }
         if (plainSkinEnabled && !state.plainBubbleActive) {
             UIUserInterfaceStyle skinStyle=DY778ChatStyle(cell);
             state.plainBubbleActive=DY778ApplyPlainBubbleSkin(state,cell,state.outgoing,[UITraitCollection traitCollectionWithUserInterfaceStyle:skinStyle]);
             if (state.plainBubbleActive) state.geometryGeneration=0;
         }
+        DY778LayoutPosition requested=DY778PreferredPosition(@"time.position");
+        BOOL hasLane=DY778SetClockInset(cell,state,metric,showTime,requested==DY778LayoutAbove);
         UIView *content = state.messageContentView;
         UIView *bubble = state.bubbleView;
         if (state.geometryGeneration != DY778DecorationGeneration || !DY778CanBeBubble(bubble, cell) || (content && !DY778CanBeBubble(content, cell))) {
@@ -817,9 +1101,32 @@ static void DY778UpdateCell(UITableViewCell *cell) {
             state.bubbleView = bubble; state.messageContentView = content; state.geometryGeneration = DY778DecorationGeneration;
         }
         CGRect bubbleRect = DY778BubbleRect(cell, bubble, content);
+        CGRect layoutBounds=CGRectIntersection(cell.bounds,[cell.contentView convertRect:cell.contentView.bounds toView:cell]);
+        UIView *safeWindow=cell.window; CGRect visible=[safeWindow convertRect:safeWindow.safeAreaLayoutGuide.layoutFrame toView:cell];
+
+        layoutBounds=CGRectIntersection(layoutBounds,CGRectMake(visible.origin.x,layoutBounds.origin.y,visible.size.width,layoutBounds.size.height));
+        if (!DY778ValidRect(layoutBounds)) { DY778HideCellDecorations(state); return; }
+        UIView *primary=state.timeAnchorView;
+        if (showTime && !DY778DisplayedInCell(primary,cell)) {
+            NSInteger score=0; NSUInteger budget=185; UIView *found=nil;
+            DY778TimeAnchorInTree(cell.contentView,cell,state,0,&budget,&score,&found); state.timeAnchorView=primary=found;
+        }
+        CGRect timeRect=CGRectNull;
+        if (primary) { CGRect paint=DY778VisibleObstacleBounds(primary); if (DY778ValidRect(paint)) timeRect=CGRectIntersection(layoutBounds,[primary convertRect:paint toView:cell]); }
+        if (!DY778ValidRect(timeRect)) timeRect=CGRectIntersection(layoutBounds,bubbleRect);
+        BOOL timeOutgoing=state.outgoing;
+        if (showTime && !state.directionKnown && DY778ValidRect(timeRect)) {
+
+            CGFloat right=CGRectGetMaxX(layoutBounds)-CGRectGetMaxX(timeRect),left=CGRectGetMinX(timeRect)-CGRectGetMinX(layoutBounds);
+            if (right>=0 && right<65 && left>right+24) timeOutgoing=YES;
+        }
+        if (showTime && !DY778ValidRect(timeRect)) {
+            CGFloat w=MAX(10,layoutBounds.size.width*.35),h=MIN(38,layoutBounds.size.height);
+            CGFloat gutter=MIN(52,layoutBounds.size.width*.13);
+            timeRect=CGRectMake(timeOutgoing ? CGRectGetMaxX(layoutBounds)-gutter-w : CGRectGetMinX(layoutBounds)+gutter,CGRectGetMidY(layoutBounds)-h/2,w,h);
+        }
         if (!DY778ValidRect(bubbleRect) || !CGRectIntersectsRect(cell.bounds, bubbleRect)) {
-            if (!showRecall && !showEdit) { DY778HideCellDecorations(state); return; }
-            bubbleRect = CGRectInset(cell.contentView.frame, 8, 3);
+            bubbleRect=showTime ? timeRect : CGRectInset(layoutBounds,8,3);
         }
         UIUserInterfaceStyle style = DY778ChatStyle(cell);
         UITraitCollection *traits = [UITraitCollection traitCollectionWithUserInterfaceStyle:style];
@@ -831,7 +1138,8 @@ static void DY778UpdateCell(UITableViewCell *cell) {
             [cell.contentView addSubview:state.timeLabel];
         }
         if (!state.recallBadge) { state.recallBadge = [DY778RecallBadge new]; state.recallBadge.accessibilityIdentifier = @"DY778.RecallBadge"; [cell.contentView addSubview:state.recallBadge]; }
-        if (state.timeLabel.superview != cell.contentView) [cell.contentView addSubview:state.timeLabel];
+        UIView *clockParent=hasLane ? cell : cell.contentView;
+        if (state.timeLabel.superview!=clockParent) [clockParent addSubview:state.timeLabel];
         if (state.recallBadge.superview != cell.contentView) [cell.contentView addSubview:state.recallBadge];
         if (state.timeLabel.overrideUserInterfaceStyle != style) state.timeLabel.overrideUserInterfaceStyle = style;
         if (state.recallBadge.overrideUserInterfaceStyle != style) state.recallBadge.overrideUserInterfaceStyle = style;
@@ -853,7 +1161,6 @@ static void DY778UpdateCell(UITableViewCell *cell) {
         CGFloat editHeight = showEdit ? ceil(state.editBadge.titleLabel.font.lineHeight) + 4 : 0;
         DY778LayoutItem recallItem = {recallWidth, recallHeight, showRecall, DY778PreferredPosition(@"recall.position")};
         DY778LayoutItem editItem = {editWidth, editHeight, showEdit, DY778PreferredPosition(@"edit.position")};
-        CGRect layoutBounds = CGRectIntersection(cell.bounds, [cell.contentView convertRect:cell.contentView.bounds toView:cell]);
         CGFloat available = CGRectGetMaxX(layoutBounds) - CGRectGetMaxX(bubbleRect) - 9;
         if (available >= 40) {
             if (recallItem.position == DY778LayoutRight) recallItem.width = MIN(recallItem.width, available);
@@ -864,14 +1171,30 @@ static void DY778UpdateCell(UITableViewCell *cell) {
         UIEdgeInsets badgeInsets = UIEdgeInsetsMake(compact ? 1 : 2, 6, compact ? 1 : 2, 6);
         state.recallBadge.contentEdgeInsets = badgeInsets; state.editBadge.contentEdgeInsets = badgeInsets;
         DY778LayoutRect obstacles[128]; size_t count = 0; NSUInteger budget = 240;
-        DY778CollectObstacles(cell, cell, bubble, content, state, 0, &budget, obstacles, &count);
-        DY778DecorationLayoutResult layout = DY778ComputeDecorationLayout(DY778LayoutRectFromCGRect(layoutBounds), DY778LayoutRectFromCGRect(bubbleRect), timeItem, recallItem, editItem, state.outgoing, obstacles, count);
+        DY778CollectObstacles(cell,cell,showTime && primary ? primary : bubble,content,state,0,&budget,obstacles,&count);
+        DY778DecorationLayoutResult layout = DY778ChatLayout(DY778LayoutRectFromCGRect(layoutBounds), DY778LayoutRectFromCGRect(bubbleRect), DY778LayoutRectFromCGRect(showTime ? timeRect : bubbleRect), timeItem, recallItem, editItem, timeOutgoing, obstacles, count);
+        BOOL side=requested==DY778LayoutRight;
+        BOOL correctSide=timeOutgoing ? CGRectGetMaxX(DY778CGRectFromLayoutRect(layout.frames[0]))<=CGRectGetMinX(timeRect) : layout.frames[0].x>=CGRectGetMaxX(timeRect);
+        BOOL cleanSide=side && layout.visible[0] && correctSide && DY778LayoutFits(layout.frames[0],DY778LayoutRectFromCGRect(layoutBounds),obstacles,count);
+        if (showTime && metric && !hasLane && metric.nativeHeight>0 && side && !cleanSide && !metric.needsSideFallback) {
+            metric.needsSideFallback=YES; DY778RemeasureClockRows(state.controller);
+        }
+        if (hasLane && !cleanSide) {
+            DY778LayoutRect row=DY778LayoutRectFromCGRect(CGRectMake(CGRectGetMinX(layoutBounds),CGRectGetMinY(cell.bounds),layoutBounds.size.width,cell.bounds.size.height));
+            DY778LayoutRect band;
+            if (DY778ClockLane(row,DY778LayoutRectFromCGRect(layoutBounds),DY778LayoutRectFromCGRect(timeRect),timeItem,requested==DY778LayoutAbove,timeOutgoing,&band)) {
+                DY778LayoutItem noTime={0};
+                layout=DY778ComputeDecorationLayout(DY778LayoutRectFromCGRect(layoutBounds),DY778LayoutRectFromCGRect(bubbleRect),noTime,recallItem,editItem,timeOutgoing,obstacles,count);
+                layout.frames[0]=band; layout.visible[0]=1;
+            }
+        }
         UIView *views[3] = {state.timeLabel, state.recallBadge, state.editBadge};
         for (NSUInteger i = 0; i < 3; i++) {
             views[i].hidden = !layout.visible[i];
             if (layout.visible[i]) {
-                views[i].frame = [cell convertRect:DY778CGRectFromLayoutRect(layout.frames[i]) toView:cell.contentView];
-                [cell.contentView bringSubviewToFront:views[i]];
+                UIView *parent=views[i].superview;
+                views[i].frame=[cell convertRect:DY778CGRectFromLayoutRect(layout.frames[i]) toView:parent];
+                [parent bringSubviewToFront:views[i]];
             }
         }
     } @finally { state.updating = NO; }
@@ -915,10 +1238,13 @@ static void DY778QueueCellUpdate(UITableViewCell *cell) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(.04 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         self.scheduled = NO;
         if (self.invalidationPending) { DY778DecorationGeneration++; self.invalidationPending = NO; }
+        BOOL enabled=DY778Bool(@"time.enabled");
+        NSString *clockKey=enabled ? [NSString stringWithFormat:@"%@|%.2f|%@|%d",DY778String(@"time.position"),DY778TimeFont().lineHeight,DY778String(@"time.format"),DY778Bool(@"time.smartDate")] : @"off";
         for (UIViewController *controller in self.controllers) {
             if (!controller.isViewLoaded || !controller.view.window) continue;
             UITableView *table = DY778Read(controller, @"tableView");
             if (![table isKindOfClass:UITableView.class]) continue;
+            if (DY778ClockTableNeedsLayout(table,clockKey,enabled)) DY778RemeasureClockRows(controller);
             for (UITableViewCell *cell in table.visibleCells) {
                 DY778CellState(cell, YES).controller = controller;
                 DY778QueueCellUpdate(cell);
@@ -965,7 +1291,10 @@ static void DY778WillDisplay(id controller, SEL selector, UITableView *table, UI
     DY778OriginalWillDisplay(controller, selector, table, cell, path);
     if (![cell isKindOfClass:UITableViewCell.class]) return;
     [[DY778MessageUICoordinator shared].controllers addObject:controller];
-    DY778CellState(cell, YES).controller = controller;
+    DY778CellDecorationState *state = DY778CellState(cell, YES);
+    DY778RestoreClockInset(cell,state);
+    if (state.message || state.timestamp) DY778ResetMessageBinding(state);
+    state.controller = controller;
     DY778QueueCellUpdate(cell);
 }
 static void DY778InstallLifecycleHook(NSString *name) {
@@ -1020,9 +1349,11 @@ static void DY778InstallCellHooks(NSString *name) {
     if (![DY778InstalledUIHooks containsObject:reuseKey] && DY778Signature(cls, reuse, "v", 2)) {
         __block IMP original = NULL;
         IMP replacement = imp_implementationWithBlock(^(UITableViewCell *cell) {
+            DY778RestoreClockInset(cell,DY778CellState(cell,NO));
             DY778ArchiveCellWillReuse(cell);
             DY778CellDecorationState *state = DY778CellState(cell, NO);
-            DY778HideCellDecorations(state); DY778ClearNativeMediaFallback(state); state.controller = nil; state.message = nil; state.observedMessage = nil; state.messageKey = nil; state.conversationID = nil; state.timestamp = 0; state.outgoing = NO; state.appearanceGeneration = 0; state.geometryGeneration = 0; state.bubbleView = nil; state.messageContentView = nil;
+            DY778ResetMessageBinding(state);
+            state.controller = nil;
             ((void (*)(id, SEL))original)(cell, reuse);
         });
         if (DY778Hook(cls, reuse, replacement, &original)) [DY778InstalledUIHooks addObject:reuseKey]; else imp_removeBlock(replacement);
@@ -1072,6 +1403,10 @@ void DY778InstallMessageUIHooks(void) {
     if (!DY778InstalledUIHooks) DY778InstalledUIHooks = [NSMutableSet set];
     [DY778MessageUICoordinator shared];
     Class cls = NSClassFromString(@"AWEIMMessageListViewController");
+    if (!DY778OriginalRowHeight) {
+        SEL height=@selector(tableView:heightForRowAtIndexPath:);
+        if (DY778Signature(cls,height,@encode(CGFloat),4)) DY778Hook(cls,height,(IMP)DY778ChatRowHeight,(IMP *)&DY778OriginalRowHeight);
+    }
     if (!DY778OriginalWillDisplay) {
         SEL selector = NSSelectorFromString(@"tableView:willDisplayCell:forRowAtIndexPath:");
         BOOL installed = DY778Signature(cls, selector, "v", 5) && DY778Hook(cls, selector, (IMP)DY778WillDisplay, (IMP *)&DY778OriginalWillDisplay);
@@ -1100,7 +1435,7 @@ void DY778InstallMessageUIHooks(void) {
         self.caption = [UILabel new]; self.caption.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium]; self.caption.textColor = UIColor.secondaryLabelColor;
         self.avatar = [UIImageView new]; self.avatar.contentMode = UIViewContentModeScaleAspectFill; self.avatar.image = [UIImage systemImageNamed:@"person.crop.circle.fill"]; self.avatar.layer.cornerRadius = 15; self.avatar.layer.masksToBounds = YES;
         self.bubble = [UILabel new]; self.bubble.text = @"  每一句，都有迹可循。 "; self.bubble.font = [UIFont systemFontOfSize:13]; self.bubble.textColor = UIColor.labelColor; self.bubble.numberOfLines = 2; self.bubble.layer.cornerRadius = 12; self.bubble.layer.masksToBounds = YES;
-        self.hint = [UILabel new]; self.hint.font = [UIFont systemFontOfSize:10]; self.hint.textColor = UIColor.tertiaryLabelColor; self.hint.numberOfLines = 2; self.hint.text = @"右侧共用一列 · 空间不足时整体避让";
+        self.hint = [UILabel new]; self.hint.font = [UIFont systemFontOfSize:10]; self.hint.textColor = UIColor.tertiaryLabelColor; self.hint.numberOfLines = 2; self.hint.text = nil;
         self.timeLabel = [UILabel new]; self.recallBadge = [DY778RecallBadge new]; self.recallBadge.userInteractionEnabled = NO;
         for (UIView *view in @[self.caption, self.avatar, self.bubble, self.hint, self.timeLabel, self.recallBadge]) [self addSubview:view];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refresh:) name:DY778PreferencesChangedNotification object:nil];
@@ -1120,6 +1455,8 @@ void DY778InstallMessageUIHooks(void) {
     self.backgroundColor = DY778CardBackground();
     self.caption.text = DY778Bool(self.editPreview ? @"edit.enabled" : @"recall.enabled") || DY778Bool(@"time.enabled") ? @"样式预览" : @"样式预览 · 尚未启用";
     self.avatar.tintColor = DY778Accent(); self.avatar.backgroundColor = [DY778Accent() colorWithAlphaComponent:.12]; DY778LoadCurrentAccountAvatar(self.avatar);
+    DY778LayoutPosition pos=DY778PreferredPosition(@"time.position");
+    self.hint.text=pos==DY778LayoutAbove ? @"消息上方预留时间行" : pos==DY778LayoutBelow ? @"消息下方预留时间行" : @"收右发左，长消息空间不足时下移一行";
     BOOL recallPlain=DY778Bool(@"recall.plainBubbleOnSkin");
     BOOL recallTint=DY778Bool(@"recall.tintBubble");
     if (self.editPreview) self.bubble.backgroundColor=DY778Bool(@"edit.tintBubble") ? DY778TintColor(@"edit.bubbleColor") : [DY778Accent() colorWithAlphaComponent:.11];

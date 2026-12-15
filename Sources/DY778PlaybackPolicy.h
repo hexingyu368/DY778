@@ -37,4 +37,10 @@ static inline int DY778PlaybackFrameContains(const DY778PlaybackFrame *frame, co
         if (frame->object == object && frame->hook == hook) return 1;
     return 0;
 }
+static inline int DY778PlaybackFrameContainsObject(const DY778PlaybackFrame *frame, const void *object) {
+    if (!object) return 0;
+    for (; frame; frame = frame->previous)
+        if (frame->object == object) return 1;
+    return 0;
+}
 #endif

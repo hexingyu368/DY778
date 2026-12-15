@@ -13,16 +13,16 @@ static inline unsigned DY778LiveLikeTarget(double value) {
     return value > DY778LiveLikeMaximumTarget ? DY778LiveLikeMaximumTarget : (unsigned)value;
 }
 static inline double DY778LiveLikeInterval(double value) {
-    if (!isfinite(value) || value <= 0) return 1.0;
-    return round(fmin(2.0, fmax(.6, value)) * 10.0) / 10.0;
+    if (!isfinite(value) || value <= 0) return .3;
+    return round(fmin(2.0, fmax(.1, value)) * 10.0) / 10.0;
 }
 static inline double DY778LiveLikePause(double value) {
-    if (!isfinite(value) || value <= 0) return 1.5;
-    return round(fmin(3.0, fmax(1.0, value)) * 10.0) / 10.0;
+    if (!isfinite(value) || value <= 0) return 1.0;
+    return round(fmin(3.0, fmax(.5, value)) * 10.0) / 10.0;
 }
 
 static inline double DY778LiveLikeNativeGap(double interval) {
-    return fmin(.7, DY778LiveLikeInterval(interval) - .15);
+    return fmax(.03, fmin(.7, DY778LiveLikeInterval(interval) * .5));
 }
 static inline double DY778LiveLikeInitialDelay(double interval, double nativeGap) {
     double reset = isfinite(nativeGap) && nativeGap > 0 ? nativeGap + .15 : 0;

@@ -1,6 +1,7 @@
 #import "DY778RadarMonitor.h"
 #import "DY778RadarApi.h"
 #import "DY778RadarPolicy.h"
+#import "DY778AccountScope.h"
 #import <float.h>
 NSNotificationName const DY778RadarMonitorStatusChanged = @"DY778Radar.MonitorStatusChanged";
 NSNotificationName const DY778RadarMonitorAlert = @"DY778Radar.MonitorAlert";
@@ -12,6 +13,7 @@ static NSString *const DY778RadarMonitorOwner = @"DY778Radar.Monitor";
 @property(nonatomic) NSUInteger generation;
 @property(nonatomic, copy) NSString *flightUID;
 @property(nonatomic, strong) NSTimer *timer;
+@property(nonatomic, strong) NSTimer *cycleDeadline;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *attempts;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *failures;
 @property(nonatomic) NSTimeInterval lastPruned;
@@ -26,14 +28,20 @@ static NSString *const DY778RadarMonitorOwner = @"DY778Radar.Monitor";
     return self;
 }
 - (void)start {
+    if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ [self start]; }); return; }
     if (self.started) return;
     self.started = YES;
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(becameActive) name:UIApplicationDidBecomeActiveNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(resignedActive) name:UIApplicationWillResignActiveNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(settingsChanged) name:DY778RadarStoreChanged object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(accountChanged) name:DY778AccountScopeChangedNotification object:nil];
     [self becameActive];
 }
 - (BOOL)active { return UIApplication.sharedApplication.applicationState == UIApplicationStateActive; }
+- (void)accountChanged {
+    if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ [self accountChanged]; }); return; }
+    [self cancelCycle]; [self synchronizeAccount]; [self schedule]; [self notify];
+}
 - (void)notify { [NSNotificationCenter.defaultCenter postNotificationName:DY778RadarMonitorStatusChanged object:self]; }
 - (NSString *)status {
     if (!DY778RadarStore.shared.accountID.length) return @"请先登录抖音";
@@ -46,10 +54,12 @@ static NSString *const DY778RadarMonitorOwner = @"DY778Radar.Monitor";
 }
 - (void)cancelCycle {
     self.generation++;
+    [self.cycleDeadline invalidate]; self.cycleDeadline = nil;
     [self.timer invalidate]; self.timer = nil; self.busy = NO; self.flightUID = nil;
     [DY778RadarNetwork.shared cancelOwner:DY778RadarMonitorOwner];
 }
 - (void)synchronizeAccount {
+    if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ [self synchronizeAccount]; }); return; }
     if (self.reconciling) return;
     NSString *account = DY778RadarCurrentAccount();
     if ([account isEqual:DY778RadarStore.shared.accountID]) return;
@@ -60,7 +70,7 @@ static NSString *const DY778RadarMonitorOwner = @"DY778Radar.Monitor";
 }
 - (void)becameActive {
     if (!self.active) return;
-    [self synchronizeAccount]; [DY778RadarStore.shared prune]; [DY778RadarStore.shared save]; [self schedule];
+    [self synchronizeAccount]; [DY778RadarStore.shared prune]; [DY778RadarStore.shared save]; [self schedule]; [self notify];
 }
 - (void)resignedActive {
     [self cancelCycle]; [DY778RadarNetwork.shared cancelAll]; [DY778RadarStore.shared flush]; [self notify];
@@ -69,6 +79,7 @@ static NSString *const DY778RadarMonitorOwner = @"DY778Radar.Monitor";
     return self.active && DY778RadarStore.shared.accountID.length && [DY778RadarStore.shared.options[@"enabled"] boolValue];
 }
 - (void)settingsChanged {
+    if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ [self settingsChanged]; }); return; }
     if (self.reconciling) return;
     NSDictionary *target = self.flightUID ? [DY778RadarStore.shared target:self.flightUID] : nil;
     if (self.busy && (![self enabled] || !target || [target[@"paused"] boolValue])) [self cancelCycle];
@@ -94,21 +105,24 @@ static NSString *const DY778RadarMonitorOwner = @"DY778Radar.Monitor";
     if (next == DBL_MAX) return;
     __weak typeof(self) weakSelf = self;
     self.timer = [NSTimer timerWithTimeInterval:MAX(0.2, next) repeats:NO block:^(NSTimer *timer) {
+        if (weakSelf.timer != timer) return;
         weakSelf.timer = nil; [weakSelf tick];
     }];
     self.timer.tolerance = MIN(2, MAX(0.1, next * 0.1));
     [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSRunLoopCommonModes];
 }
 - (void)checkNow {
-    [self synchronizeAccount]; [self tick];
+    if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ [self checkNow]; }); return; }
+    [self start]; [self synchronizeAccount]; [self tick];
 }
 - (void)invalidateTarget:(NSString *)uid {
+    if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ [self invalidateTarget:uid]; }); return; }
     if ([self.flightUID isEqual:uid]) [self cancelCycle];
     [self schedule];
 }
 - (BOOL)valid:(NSUInteger)generation uid:(NSString *)uid account:(NSString *)account {
     NSDictionary *person = [DY778RadarStore.shared target:uid];
-    return generation == self.generation && self.enabled && [account isEqual:DY778RadarCurrentAccount()] &&
+    return self.busy && [self.flightUID isEqual:uid] && generation == self.generation && self.enabled && [account isEqual:DY778RadarCurrentAccount()] &&
         [account isEqual:DY778RadarStore.shared.accountID] && person && ![person[@"paused"] boolValue];
 }
 - (void)tick {
@@ -124,14 +138,31 @@ static NSString *const DY778RadarMonitorOwner = @"DY778Radar.Monitor";
     if (!person) { [self schedule]; return; }
     if (NSDate.date.timeIntervalSince1970 - self.lastPruned > 60) { self.lastPruned = NSDate.date.timeIntervalSince1970; [DY778RadarStore.shared prune]; }
     self.busy = YES; self.flightUID = person[@"uid"];
+    [self.timer invalidate]; self.timer = nil;
     NSString *uid = self.flightUID, *account = DY778RadarStore.shared.accountID;
     NSUInteger generation = ++self.generation;
+
+    __weak typeof(self) weakSelf = self;
+    self.cycleDeadline = [NSTimer timerWithTimeInterval:90 repeats:NO block:^(NSTimer *timer) {
+        typeof(self) monitor = weakSelf;
+        if (!monitor || monitor.cycleDeadline != timer || generation != monitor.generation) return;
+        if (![monitor valid:generation uid:uid account:account]) { [monitor discard:generation]; return; }
+
+        NSUInteger retired = ++monitor.generation;
+        [DY778RadarNetwork.shared cancelOwner:DY778RadarMonitorOwner];
+        [monitor finish:retired uid:uid events:@[] error:DY778RadarError(408, @"本轮检测超时，稍后自动重试。")];
+    }];
+    [NSRunLoop.mainRunLoop addTimer:self.cycleDeadline forMode:NSRunLoopCommonModes];
     self.attempts[uid] = @(NSProcessInfo.processInfo.systemUptime);
     [DY778RadarStore.shared updateTarget:uid values:@{@"lastAttempt": @(NSDate.date.timeIntervalSince1970), @"status": @"正在检测…"}];
     [self notify];
+    if (![self valid:generation uid:uid account:account]) { [self discard:generation]; return; }
     [DY778RadarApi profile:person owner:DY778RadarMonitorOwner completion:^(id profile, NSError *error) {
         if (![self valid:generation uid:uid account:account]) { [self discard:generation]; return; }
         if (error) { [self finish:generation uid:uid events:@[] error:error]; return; }
+        if (![profile isKindOfClass:NSDictionary.class] || ![profile[@"uid"] isEqual:uid]) {
+            [self finish:generation uid:uid events:@[] error:DY778RadarError(502, @"资料归属未确认，已保留上次记录。")]; return;
+        }
         NSArray *profileEvents = [DY778RadarStore.shared applyProfile:profile forUID:uid];
         if (profileEvents.count && self.active && [DY778RadarStore.shared.options[@"alerts"] boolValue])
             [NSNotificationCenter.defaultCenter postNotificationName:DY778RadarMonitorAlert object:profileEvents];
@@ -172,10 +203,14 @@ static NSString *const DY778RadarMonitorOwner = @"DY778Radar.Monitor";
 }
 - (void)discard:(NSUInteger)generation {
     if (generation != self.generation) return;
+    self.generation++;
+    [self.cycleDeadline invalidate]; self.cycleDeadline = nil;
     self.busy = NO; self.flightUID = nil; [self synchronizeAccount]; [self schedule]; [self notify];
 }
 - (void)finish:(NSUInteger)generation uid:(NSString *)uid events:(NSArray *)events error:(NSError *)error {
     if (generation != self.generation) return;
+    self.generation++;
+    [self.cycleDeadline invalidate]; self.cycleDeadline = nil;
     self.failures[uid] = error ? @(MIN(8, [self.failures[uid] unsignedIntValue] + 1)) : @0;
     NSString *status = error ? [NSString stringWithFormat:@"%@（稍后重试）", error.localizedDescription] : @"检测完成";
     // 退避在失败请求完成后才开始，避免超时重试死循环。

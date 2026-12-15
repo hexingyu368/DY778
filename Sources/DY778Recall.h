@@ -1,6 +1,7 @@
 #import "DY778Core.h"
 
 FOUNDATION_EXPORT void DY778InstallRecallHooks(void);
+FOUNDATION_EXPORT void DY778RecallWithBackupRead(void (^action)(void));
 FOUNDATION_EXPORT void DY778ObserveMessage(id message);
 FOUNDATION_EXPORT BOOL DY778MessageWasRecalled(id message);
 FOUNDATION_EXPORT NSDictionary *DY778RecallRecordForMessage(id message);

@@ -1,4 +1,3 @@
-// 自动生成的私有常量，不含任何凭据。
 #pragma once
 typedef NS_ENUM(NSUInteger,DY778FansPrivateKey) {
     DY778FansLiveOrigin,

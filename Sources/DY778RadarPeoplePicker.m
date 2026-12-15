@@ -1,6 +1,7 @@
 #import "DY778Core.h"
 #import "DY778RadarUI.h"
 #import "DY778RadarApi.h"
+#import "DY778AccountScope.h"
 @interface DY778RadarPeoplePicker () <UISearchResultsUpdating, UISearchControllerDelegate>
 @property(nonatomic, copy) NSString *account;
 @property(nonatomic, copy) NSString *requestOwner;
@@ -14,14 +15,17 @@
 @property(nonatomic) BOOL resolving;
 @property(nonatomic) BOOL loaded;
 @property(nonatomic) NSUInteger generation;
+@property(nonatomic) NSUInteger accountGeneration;
 @property(nonatomic, copy) NSString *loadError;
 @property(nonatomic, strong) NSError *lastLoadError;
 @property(nonatomic, strong) NSDictionary *resolved;
+@property(nonatomic) DY778RadarLookupMode lookupMode;
 @property(nonatomic, strong) UIBarButtonItem *doneButton;
 @end
 @implementation DY778RadarPeoplePicker
 - (void)viewDidLoad {
     [super viewDidLoad]; self.title = @"选择关注对象"; self.account = DY778RadarStore.shared.accountID;
+    self.accountGeneration = DY778AccountScopeGeneration();
     self.requestOwner = [@"DY778Radar.Picker." stringByAppendingString:NSUUID.UUID.UUIDString];
     self.friends = [NSMutableArray array]; self.selected = [NSMutableDictionary dictionary];
     self.doneButton = [[UIBarButtonItem alloc] initWithTitle:@"确定" style:UIBarButtonItemStyleDone target:self action:@selector(confirm)];
@@ -57,7 +61,18 @@
     if (!self.loaded) self.loadError = @"加载已暂停，点击继续";
     [self.tableView reloadData];
 }
-- (void)refresh { if (self.isViewLoaded) [self selectionChanged]; }
+- (void)refresh {
+    if (!self.isViewLoaded) return;
+    if (!DY778AccountScopeMatches(self.account,self.accountGeneration)) {
+        [self interrupted]; [self.friends removeAllObjects]; [self.selected removeAllObjects];
+        self.resolved = nil; self.loaded = NO; self.loadError = @"账号已切换，请返回后重新打开";
+    }
+    [self selectionChanged];
+}
+- (BOOL)checkAccount:(NSString *)account {
+    if (!DY778AccountScopeMatches(self.account,self.accountGeneration)) { [self refresh]; return NO; }
+    return [super checkAccount:account];
+}
 - (void)selectionChanged {
     self.doneButton.title = [NSString stringWithFormat:@"确定 (%lu)", (unsigned long)self.selected.count];
     self.doneButton.enabled = self.selected.count > 0; [self.tableView reloadData];
@@ -85,7 +100,7 @@
     [DY778RadarApi friendsForOwner:self.requestOwner completion:^(id users, NSError *error) {
         typeof(self) self = weakSelf; if (!self || self.generation != generation) return;
         self.loading = NO; [self.spinner stopAnimating];
-        if (![self.account isEqual:DY778RadarStore.shared.accountID]) { self.loadError = @"账号已切换，请返回重试"; [self.tableView reloadData]; return; }
+        if (!DY778AccountScopeMatches(self.account,self.accountGeneration) || ![self.account isEqual:DY778RadarStore.shared.accountID]) { [self refresh]; return; }
         if (error) { self.loadError = error.localizedDescription; self.lastLoadError = error; [self.tableView reloadData]; return; }
         self.loaded = YES;
         self.friends = [users mutableCopy];
@@ -105,9 +120,6 @@
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:retry ? @"好友加载未完成" : @"查找未完成"
         message:error.localizedDescription preferredStyle:UIAlertControllerStyleAlert];
     alert.overrideUserInterfaceStyle = DY778RadarStyle(); alert.view.tintColor = DY778RadarAccent();
-    [alert addAction:[UIAlertAction actionWithTitle:@"复制诊断" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        DY778RadarCopy(self, DY778RadarDiagnosticText(error));
-    }]];
     if (retry) [alert addAction:[UIAlertAction actionWithTitle:@"重新加载" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { [self loadFriends]; }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
     [DY778RadarTopController(self) presentViewController:alert animated:YES completion:nil];
@@ -116,11 +128,11 @@
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section { return section == 1 && !self.resolved ? 0.01 : UITableViewAutomaticDimension; }
 - (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section { return section == 1 && !self.resolved ? 0.01 : UITableViewAutomaticDimension; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? 1 : section == 1 ? (self.resolved ? 1 : 0) : self.visibleFriends.count + 1;
+    return section == 0 ? 3 : section == 1 ? (self.resolved ? 1 : 0) : self.visibleFriends.count + 1;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"非互关也可以添加";
-    if (section == 1) return self.resolved ? @"抖音号查找结果" : nil;
+    if (section == 1) return self.resolved ? @[@"抖音号查找结果", @"用户 UID 查找结果", @"主页分享链接查找结果"][self.lookupMode] : nil;
     return self.search.searchBar.text.length ? [NSString stringWithFormat:@"匹配 %lu 人 · 已加载 %lu 人", (unsigned long)self.visibleFriends.count, (unsigned long)self.friends.count] :
         [NSString stringWithFormat:@"互关好友 · 已加载 %lu 人", (unsigned long)self.friends.count];
 }
@@ -141,8 +153,11 @@
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
     if (path.section == 0) {
-        UITableViewCell *cell = DY778RadarCell(self.resolving ? @"正在查找抖音号…" : @"输入抖音号", @"按完整抖音号查找，确认昵称后勾选", @"magnifyingglass", !self.resolving);
-        if (self.resolving) {
+        NSArray *titles = @[@"抖音号", @"用户 UID", @"主页分享链接"];
+        NSArray *details = @[@"输入主页显示的完整抖音号，核验资料后选择", @"输入用户的数字 UID，直接查询主页资料", @"粘贴对方主页长短链接或完整分享文案"];
+        BOOL active = self.resolving && path.row == self.lookupMode;
+        UITableViewCell *cell = DY778RadarCell(active ? @"正在查找…" : titles[path.row], details[path.row], path.row == DY778RadarLookupProfileLink ? @"link" : @"magnifyingglass", !self.resolving);
+        if (active) {
             UIActivityIndicatorView *indicator = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
             indicator.color = DY778RadarAccent(); [indicator startAnimating]; cell.accessoryView = indicator;
         }
@@ -158,7 +173,7 @@
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path {
     [tableView deselectRowAtIndexPath:path animated:YES]; if (![self checkAccount:self.account]) return;
-    if (path.section == 0) { if (!self.resolving) [self inputHandle]; return; }
+    if (path.section == 0) { if (!self.resolving) [self inputMode:(DY778RadarLookupMode)path.row]; return; }
     NSArray *visible = self.visibleFriends;
     if (path.section == 2 && (NSUInteger)path.row >= visible.count) { if (self.lastLoadError) [self showFailure:self.lastLoadError retryFriends:YES]; else [self loadFriends]; return; }
     NSDictionary *profile = path.section == 1 ? self.resolved : visible[(NSUInteger)path.row];
@@ -191,26 +206,30 @@
     UIViewController *presenter = DY778RadarTopController(self);
     [presenter presentViewController:alert animated:YES completion:nil];
 }
-- (void)inputHandle {
+- (void)inputMode:(DY778RadarLookupMode)mode {
     [self.view endEditing:YES];
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"通过抖音号添加" message:@"请输入主页中显示的抖音号，不是昵称。" preferredStyle:UIAlertControllerStyleAlert];
+    NSArray *titles = @[@"通过抖音号添加", @"通过用户 UID 添加", @"通过主页分享链接添加"];
+    NSArray *messages = @[@"请输入主页中显示的完整抖音号，不是昵称。纯数字抖音号也可使用此入口。", @"请输入该用户的数字 UID。查到主页资料后，请核对昵称再选择。", @"请从对方主页复制分享链接，支持长链接、短链接和包含链接的分享文案。"];
+    NSArray *placeholders = @[@"输入完整抖音号", @"输入数字用户 UID", @"粘贴主页链接或分享文案"];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:titles[mode] message:messages[mode] preferredStyle:UIAlertControllerStyleAlert];
     alert.overrideUserInterfaceStyle = DY778RadarStyle(); alert.view.tintColor = DY778RadarAccent();
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) { field.placeholder = @"输入完整抖音号"; field.autocorrectionType = UITextAutocorrectionTypeNo; field.autocapitalizationType = UITextAutocapitalizationTypeNone; field.clearButtonMode = UITextFieldViewModeWhileEditing; }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) { field.placeholder = placeholders[mode]; field.keyboardType = mode == DY778RadarLookupUID ? UIKeyboardTypeNumberPad : UIKeyboardTypeDefault; field.autocorrectionType = UITextAutocorrectionTypeNo; field.autocapitalizationType = UITextAutocapitalizationTypeNone; field.clearButtonMode = UITextFieldViewModeWhileEditing; }];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     __weak UIAlertController *weakAlert = alert;
     [alert addAction:[UIAlertAction actionWithTitle:@"查找" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        NSString *handle = weakAlert.textFields.firstObject.text ?: @"";
-        [weakAlert dismissViewControllerAnimated:YES completion:^{ [self resolveInput:handle]; }];
+        NSString *input = weakAlert.textFields.firstObject.text ?: @"";
+        [weakAlert dismissViewControllerAnimated:YES completion:^{ [self resolveInput:input mode:mode]; }];
     }]];
     [DY778RadarTopController(self) presentViewController:alert animated:YES completion:nil];
 }
-- (void)resolveInput:(NSString *)handle {
+- (void)resolveInput:(NSString *)input mode:(DY778RadarLookupMode)mode {
     if (![self checkAccount:self.account] || self.closing) return;
-    self.resolving = YES; self.resolved = nil; [self.tableView reloadData]; NSUInteger generation = self.generation;
+    self.lookupMode = mode; self.resolving = YES; self.resolved = nil; [self.tableView reloadData]; NSUInteger generation = self.generation;
     __weak typeof(self) weakSelf = self;
-    [DY778RadarApi resolveHandle:handle owner:self.requestOwner completion:^(id profile, NSError *error) {
+    [DY778RadarApi resolveInput:input mode:mode owner:self.requestOwner completion:^(id profile, NSError *error) {
         typeof(self) self = weakSelf; if (!self || generation != self.generation) return;
         self.resolving = NO;
+        if (![self checkAccount:self.account] || self.closing || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) { [self.tableView reloadData]; return; }
         if (error) { [self.tableView reloadData]; if (error.code != NSURLErrorCancelled) [self showFailure:error retryFriends:NO]; return; }
         self.resolved = profile; [self.tableView reloadData];
         [self.tableView scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:1] atScrollPosition:UITableViewScrollPositionMiddle animated:YES];

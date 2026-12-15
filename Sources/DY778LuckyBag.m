@@ -1,7 +1,15 @@
+#import "DY778LiveTaskTiming.h"
+#import "DY778DrawReminder.h"
 #import "DY778LuckyBag.h"
+#import "DY778DrawResultPolicy.h"
 #import "DY778LuckyPolicy.h"
 #import "DY778LuckyClock.h"
 #import "DY778Core.h"
+#import "DY778LiveEntries.h"
+#import "DY778LiveTools.h"
+#import "DY778LiveIdentity.h"
+#import "DY778LiveOverlays.h"
+#import "DY778LiveOverlayPolicy.h"
 #import "DY778Avatar.h"
 #import <WebKit/WebKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -118,6 +126,133 @@ static BOOL DY778LiveBindCommentRoom(id object, NSString *roomID) {
 static NSString *DY778LotteryID(id lottery) {
     return DY778LiveID(DY778Read(lottery, @"lotteryIdStr")) ?: DY778LiveID(DY778Read(lottery, @"lotteryId"));
 }
+static NSArray *DY778LuckyConditionSnapshot(id lottery) {
+    id conditions = DY778Read(lottery,@"conditionsArray");
+    if (![conditions isKindOfClass:NSArray.class] || [conditions count] > 32) return nil;
+    NSMutableArray *snapshot = [NSMutableArray new];
+    for (id condition in conditions) {
+        NSMutableDictionary *fields = [NSMutableDictionary new];
+        for (NSString *key in @[@"type",@"content",@"description_p",@"remarks",@"giftId",@"giftCount",@"needDiamondCount",@"minFansLevel",@"giftName",@"bizInfo"])
+            fields[key] = DY778Read(condition,key) ?: NSNull.null;
+        [snapshot addObject:fields];
+    }
+    return snapshot;
+}
+
+static BOOL DY778LuckyNoOtherGift(id rule) {
+    for (NSString *key in @[@"giftName",@"bizInfo"]) {
+        id raw=DY778Read(rule,key);
+        if (!raw || raw==NSNull.null) continue;
+        if (![raw isKindOfClass:NSString.class]) return NO;
+        NSString *text=[raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (text.length && !([key isEqual:@"bizInfo"] && [text isEqual:@"{}"])) return NO;
+    }
+    return YES;
+}
+static BOOL DY778LuckyFanRule8(id condition) {
+    if (!DY778LuckyNoOtherGift(condition) || ![DY778Read(condition,@"type") isEqual:@8] || ![DY778Read(condition,@"needDiamondCount") isEqual:@1]) return NO;
+    for (NSString *key in @[@"giftCount",@"giftId",@"minFansLevel"]) {
+        id value=DY778Read(condition,key);
+        if (value && value!=NSNull.null && ![value isEqual:@0]) return NO;
+    }
+    BOOL fan=NO;
+    for (NSString *key in @[@"description_p",@"remarks",@"content"]) {
+        NSString *value=DY778LiveString(DY778Read(condition,key));
+        NSString *label=[[value componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] componentsJoinedByString:@""];
+        if ([label hasPrefix:@"参与条件："] || [label hasPrefix:@"参与条件:"]) label=[label substringFromIndex:5];
+        if (!label.length || [@[@"参与条件",@"已完成",@"未完成",@"已达成",@"未达成"] containsObject:label]) continue;
+        if (![@[@"粉丝团",@"粉丝团点亮",@"点亮粉丝团",@"主播粉丝团",@"粉丝团成员",@"粉丝团用户",@"本主播粉丝团成员",@"加入粉丝团",@"加入主播粉丝团",@"加入主播的粉丝团",@"加入粉丝团（需1钻）",@"加入粉丝团(需1钻)",@"1钻加入粉丝团"] containsObject:label]) return NO;
+        fan=YES;
+    }
+    return fan;
+}
+static BOOL DY778LuckyFanCompanion(NSArray *conditions) {
+    if (conditions.count!=3) return NO;
+    BOOL fan=NO, command=NO, companion=NO;
+    for (id condition in conditions) {
+        id type=DY778Read(condition,@"type");
+        if ([type isEqual:@8]) { fan=DY778LuckyFanRule8(condition); continue; }
+        if ([type isEqual:@3]) {
+            if (!DY778LuckyNoOtherGift(condition)) return NO;
+            NSUInteger size=DY778LiveString(DY778Read(condition,@"content")).length;
+            command=size>0 && size<=500;
+        } else if ([type isEqual:@6]) {
+            if (!DY778LuckyNoOtherGift(condition)) return NO;
+            for (NSString *key in @[@"description_p",@"remarks",@"content"]) {
+                NSString *text=[DY778LiveString(DY778Read(condition,key)) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (!text.length) continue;
+                if (![@[@"点击参与",@"手动参与",@"开奖时在直播间",@"开奖时需在直播间",@"开奖时需在直播间内"] containsObject:text]) return NO;
+            }
+            companion=YES;
+        } else return NO;
+        for (NSString *key in @[@"giftCount",@"giftId",@"needDiamondCount",@"minFansLevel"]) {
+            id value=DY778Read(condition,key);
+            if (value && value!=NSNull.null && ![value isEqual:@0]) return NO;
+        }
+    }
+    return fan && command && companion;
+}
+
+static BOOL DY778LuckyCommandCompanion(NSArray *conditions) {
+    if (conditions.count!=2) return NO;
+    BOOL hasCommand=NO, hasStatus=NO;
+    for (id rule in conditions) {
+        if (!DY778LuckyNoOtherGift(rule)) return NO;
+        for (NSString *key in @[@"giftCount",@"giftId",@"needDiamondCount",@"minFansLevel"]) {
+            id value=DY778Read(rule,key);
+            if (value && value!=NSNull.null && ![value isEqual:@0]) return NO;
+        }
+        if ([DY778Read(rule,@"type") isEqual:@3]) {
+            NSUInteger size=DY778LiveString(DY778Read(rule,@"content")).length;
+            hasCommand=size && size<=500;
+        } else if ([DY778Read(rule,@"type") isEqual:@6]) {
+            for (NSString *key in @[@"description_p",@"remarks",@"content"]) {
+                NSString *text=[DY778LiveString(DY778Read(rule,key)) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (text.length && ![@[@"参与条件",@"已达成",@"未达成",@"已完成",@"未完成",@"点击参与",@"手动参与",@"开奖时在直播间",@"开奖时需在直播间",@"开奖时需在直播间内"] containsObject:text]) return NO;
+            }
+            hasStatus=YES;
+        }
+    }
+    return hasCommand && hasStatus;
+}
+static BOOL DY778LuckyConditionsIncomplete(id lottery) {
+    NSArray *conditions = DY778LuckyConditionSnapshot(lottery);
+    if (!conditions) return YES;
+    if (DY778LuckyFanCompanion(conditions) || DY778LuckyCommandCompanion(conditions)) return NO;
+    for (NSDictionary *condition in conditions) {
+        id type = condition[@"type"];
+        if (![type isKindOfClass:NSNumber.class]) return YES;
+        NSString *content = DY778LiveString(condition[@"content"]);
+        if ([type integerValue] == 3 && (!content.length || content.length > 500)) return YES;
+        BOOL text = content.length || DY778LiveString(condition[@"description_p"]).length || DY778LiveString(condition[@"remarks"]).length;
+        BOOL constraint = NO;
+        for (NSString *key in @[@"giftId",@"giftCount",@"needDiamondCount",@"minFansLevel"])
+            if ([condition[key] isKindOfClass:NSNumber.class] && [condition[key] longLongValue] > 0) constraint = YES;
+        if ([type integerValue] != 0 && !text && !constraint) return YES;
+    }
+    return NO;
+}
+static BOOL DY778LuckyDetailsCoverSummary(id lottery, NSArray *summary) {
+    NSArray *details = DY778LuckyConditionSnapshot(lottery);
+    BOOL companion=DY778LuckyFanCompanion(summary) || DY778LuckyCommandCompanion(summary);
+    for (NSDictionary *item in summary) {
+        id type = item[@"type"];
+        if (![type isKindOfClass:NSNumber.class]) return NO;
+        if (![type integerValue] || (companion && [type isEqual:@6])) continue;
+        BOOL found = NO;
+        for (NSDictionary *candidate in details) {
+            if (![candidate[@"type"] isEqual:type]) continue;
+            if ([type isEqual:@8] && (!DY778LuckyFanRule8(candidate) ||
+                ([item[@"needDiamondCount"] isKindOfClass:NSNumber.class] && [item[@"needDiamondCount"] doubleValue]>0 && !DY778LuckyFanRule8(item)))) continue;
+            id minimum = item[@"minFansLevel"], actual = candidate[@"minFansLevel"];
+            if ([minimum isKindOfClass:NSNumber.class] && [minimum longLongValue] > 0 &&
+                (![actual isKindOfClass:NSNumber.class] || [actual longLongValue] < [minimum longLongValue])) continue;
+            found = YES; break;
+        }
+        if (!found) return NO;
+    }
+    return YES;
+}
 static NSString *DY778LuckyConditionCaption(NSString *text) {
     text = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if ([text hasPrefix:@"参与条件"]) text = [[text substringFromIndex:4] stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"：: \n"]];
@@ -130,11 +265,14 @@ static BOOL DY778LuckyContains(NSString *text, NSArray<NSString *> *words) {
 static long long DY778LuckyCaptionLevel(NSString *text) {
     static NSRegularExpression *pattern; static dispatch_once_t once;
     dispatch_once(&once, ^{ pattern = [NSRegularExpression regularExpressionWithPattern:@"(?:([0-9]+)\\s*级|(?:等级|级别|Lv\\.?)\\s*[:：]?\\s*([0-9]+))" options:NSRegularExpressionCaseInsensitive error:nil]; });
-    NSTextCheckingResult *match = [pattern firstMatchInString:text options:0 range:NSMakeRange(0,text.length)];
-    if (!match) return 0;
-    for (NSUInteger i = 1; i < match.numberOfRanges; i++) if ([match rangeAtIndex:i].location != NSNotFound)
-        return [[text substringWithRange:[match rangeAtIndex:i]] longLongValue];
-    return 0;
+    long long level=0;
+    for (NSTextCheckingResult *match in [pattern matchesInString:text options:0 range:NSMakeRange(0,text.length)]) {
+        for (NSUInteger i=1; i<match.numberOfRanges; i++) {
+            NSRange range=[match rangeAtIndex:i];
+            if (range.location!=NSNotFound) level=MAX(level,[[text substringWithRange:range] longLongValue]);
+        }
+    }
+    return level;
 }
 static UIViewController *DY778LiveControllerForView(UIView *view) {
     if (![view isKindOfClass:UIView.class] || !view.window) return nil;
@@ -276,6 +414,22 @@ static NSString *DY778LuckyButtonText(id value) {
     NSString *text = [value isKindOfClass:NSAttributedString.class] ? [value string] : DY778LiveString(value);
     return [[text componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] componentsJoinedByString:@""];
 }
+
+static BOOL DY778LuckyNewMemberTask(NSString *raw) {
+    NSString *task=DY778LuckyButtonText(DY778LuckyConditionCaption(raw));
+    task=[task stringByReplacingOccurrencesOfString:@"^(?:条件)?[12][.、:：)]" withString:@"" options:NSRegularExpressionSearch range:NSMakeRange(0,task.length)];
+    for (NSString *state in @[@"未达成",@"已达成",@"未完成",@"已完成",@"去完成",@"去加入",@"未加入"]) {
+        if ([task hasSuffix:state]) { task=[task substringToIndex:task.length-state.length]; break; }
+    }
+    if ([@[@"加入粉丝团(需1钻)",@"加入粉丝团（需1钻）",@"加入粉丝团需1钻",@"加入主播的粉丝团",@"需加入主播粉丝团",@"加入粉丝团后参与",@"加入粉丝团并参与",@"发表评论并加入粉丝团",@"发送评论并加入粉丝团"] containsObject:task]) return YES;
+    return [@[@"加入粉丝团",@"需加入粉丝团",@"去加入粉丝团",@"加入主播粉丝团",@"加入粉丝团并评论",@"加入粉丝团和评论",
+              @"1钻加入粉丝团",@"加入粉丝团1钻",@"加入粉丝团(1钻)",@"加入粉丝团（1钻）",
+              @"加入粉丝团(需支付1钻)",@"加入粉丝团（需支付1钻）"] containsObject:task];
+}
+static BOOL DY778LuckyConflictingPrice(NSString *text) {
+    NSString *pattern=@"(?:[0-9.一二三四五六七八九十]{2,}|[02-9一二三四五六七八九十])钻|[0-9]元|抖币";
+    return [DY778LuckyButtonText(text) rangeOfString:pattern options:NSRegularExpressionSearch].location!=NSNotFound;
+}
 static BOOL DY778LuckyVisibleInPanel(UIView *view, UIView *panel) {
     if (![view isKindOfClass:UIView.class] || !view.window || ![view isDescendantOfView:panel] || CGRectIsEmpty(view.bounds)) return NO;
     for (UIView *parent = view; parent; parent = parent.superview) {
@@ -289,11 +443,17 @@ static BOOL DY778LuckyVisibleInPanel(UIView *view, UIView *panel) {
 static NSString *DY778LuckyViewText(UIView *view) {
     if ([view isKindOfClass:UIButton.class]) return [(UIButton *)view currentTitle] ?: [(UIButton *)view currentAttributedTitle].string ?: view.accessibilityLabel;
     if ([view isKindOfClass:UILabel.class]) return [(UILabel *)view text];
-    return view.accessibilityLabel;
+    NSString *label = view.accessibilityLabel; if (label.length) return label;
+    id renderer = DY778LiveObject(view,@"textRenderer");
+    return DY778LuckyButtonText(DY778LiveObject(renderer,@"attrStr") ?: DY778LiveObject(renderer,@"textStorage"));
 }
 static NSString *DY778LuckyLynxText(id ui) {
     id text = DY778LiveObject(ui,@"accessibilityText");
     if (![DY778LuckyButtonText(text) length]) text = DY778LiveObject(ui,@"lynxAccessibilityLabel");
+    if (![DY778LuckyButtonText(text) length]) {
+        id renderer = DY778LiveObject(ui,@"renderer");
+        text = DY778LiveObject(renderer,@"attrStr") ?: DY778LiveObject(renderer,@"textStorage");
+    }
     if (![DY778LuckyButtonText(text) length]) {
         id view = DY778LiveObject(ui,@"view"); if ([view isKindOfClass:UIView.class]) text = DY778LuckyViewText(view);
     }
@@ -327,63 +487,142 @@ static BOOL DY778LuckyLynxEnabled(id ui) {
 @property(nonatomic, copy) NSString *eventName;
 @property(nonatomic) UIControlEvents controlEvent;
 @property(nonatomic) BOOL enabled;
+@property(nonatomic,copy) NSString *step;
+@property(nonatomic) BOOL explicitFanButton;
 @end
 @implementation DY778LuckyJoinTarget
 @end
-static BOOL DY778LuckyPaymentText(NSString *text) {
-    if (!text.length) return NO;
-    static NSRegularExpression *pattern; static dispatch_once_t once;
-    dispatch_once(&once, ^{ pattern = [NSRegularExpression regularExpressionWithPattern:@"(?:支付|扣除|消耗|花费)\\s*[0-9一二三四五六七八九十]+\\s*(?:钻石|抖币|元)" options:0 error:nil]; });
-    return [pattern firstMatchInString:text options:0 range:NSMakeRange(0,text.length)] != nil;
+
+static NSString *DY778LuckyAction(NSString *text, BOOL fan, BOOL follow) {
+    if (fan) {
+        text=[text stringByReplacingOccurrencesOfString:@"1钻石" withString:@"1钻"];
+        if ([text hasPrefix:@"加入主播粉丝团"]) text=[text stringByReplacingOccurrencesOfString:@"加入主播粉丝团" withString:@"加入粉丝团"];
+    }
+    if (!(fan && follow) && DY778LuckyClassifyButton(text.UTF8String)==DY778LuckyButtonJoin) return @"join";
+    if (follow && [@[@"关注主播",@"去关注",@"关注"] containsObject:text]) return @"follow";
+    if (follow && !fan && [@[@"关注并参与",@"关注主播并参与",@"关注主播立即参与",@"关注并参与福袋"] containsObject:text]) return @"join";
+    if (fan && !follow && [@[@"加入粉丝团",@"去加入粉丝团",@"加入主播粉丝团",@"加入粉丝团1钻",@"加入粉丝团（1钻）",@"加入粉丝团(1钻)",@"加入粉丝团(需1钻)",@"加入粉丝团（需1钻）",@"加入粉丝团需1钻",@"加入粉丝团(需支付1钻)",@"加入粉丝团（需支付1钻）",@"1钻加入粉丝团"] containsObject:text]) return @"fan";
+    if (fan && !follow && [@[@"加入粉丝团并参与",@"加入粉丝团立即参与",@"加入粉丝团并参与福袋",@"1钻加入粉丝团并参与",@"加入粉丝团并参与（1钻）",@"加入粉丝团并参与(1钻)",@"加入粉丝团并参与（需1钻）",@"加入粉丝团并参与(需1钻)",@"加入粉丝团并参与1钻"] containsObject:text]) return @"join";
+    return nil;
 }
-static NSArray<DY778LuckyJoinTarget *> *DY778LuckyNativeTargets(UIView *panel, BOOL *pageSubmitted, BOOL *paymentRequired) {
+static BOOL DY778LuckyPaymentText(NSString *text, BOOL fan, BOOL follow, BOOL *priced, BOOL *fanLabel) {
+    if (!text.length) return NO;
+    if ([text hasPrefix:@"发送评论："] || [text hasPrefix:@"评论口令："]) return NO;
+    if ([text containsString:@"加入粉丝团"] || [text containsString:@"加入主播粉丝团"]) *fanLabel=YES;
+    static NSRegularExpression *pattern; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        pattern=[NSRegularExpression regularExpressionWithPattern:@"(?:需(?:要)?|本次|本场|支付|扣除|消耗|花费|消费|付费|使用|加入(?:主播)?粉丝团(?:并参与)?[（(]?|^)([0-9.一二三四五六七八九十]+)(钻石?|抖币|元)|([0-9.一二三四五六七八九十]+)(钻石?|抖币|元)(?=加入|参与)" options:0 error:nil];
+    });
+    if (DY778LuckyContains(text,@[@"送礼后",@"需送礼",@"赠送礼物",@"需充值",@"需购买",@"续灯",@"需升级",@"需开通"])) return YES;
+    if (fan && DY778LuckyContains(text,@[@"免费参与",@"续费",@"升级灯牌"])) return YES;
+    if (!follow && DY778LuckyContains(text,@[@"需关注主播",@"去关注",@"关注并参与",@"关注主播并参与",@"关注主播立即参与"])) return YES;
+    if (!fan && DY778LuckyContains(text,@[@"需加入粉丝团",@"去加入粉丝团",@"加入粉丝团并参与",@"加入粉丝团立即参与"])) return YES;
+    for (NSTextCheckingResult *match in [pattern matchesInString:text options:0 range:NSMakeRange(0,text.length)]) {
+        NSUInteger index=[match rangeAtIndex:1].location==NSNotFound ? 3 : 1;
+        if (!fan || ![[text substringWithRange:[match rangeAtIndex:index]] isEqual:@"1"] ||
+            ![[text substringWithRange:[match rangeAtIndex:index+1]] hasPrefix:@"钻"]) return YES;
+        *priced=YES;
+    }
+    return NO;
+}
+static BOOL DY778LuckyFanDialogBody(NSString *text) {
+    NSString *body=@"主播设置仅粉丝团成员参与本次福袋，确认一键支付1钻石加入粉丝团吗";
+    if ([text hasSuffix:@"？"] || [text hasSuffix:@"?"]) text=[text substringToIndex:text.length-1];
+    return [[text stringByReplacingOccurrencesOfString:@"," withString:@"，"] isEqual:body];
+}
+static BOOL DY778LuckyFanCostLabel(NSString *text) {
+    if (!text.length || !DY778LuckyContains(text,@[@"钻",@"币",@"元"])) return NO;
+    if ([text hasPrefix:@"发送评论："] || [text hasPrefix:@"评论口令："]) return NO;
+    return [text rangeOfString:@"^(?:共|总)计?[0-9,]+钻石?$" options:NSRegularExpressionSearch].location==NSNotFound;
+}
+static NSArray<DY778LuckyJoinTarget *> *DY778LuckyNativeTargets(UIView *panel, BOOL *pageSubmitted, BOOL *paymentRequired, BOOL fan, BOOL follow, BOOL verifiedFanPrice, BOOL confirming) {
+    __block UIView *title=nil,*message=nil,*cancel=nil;
+    __block BOOL ambiguous=NO;
+    NSString *(^dialogStep)(NSString *,UIView *)=^NSString *(NSString *text,UIView *view) {
+        if ([text isEqual:@"确认支付"]) { if (title && title!=view) ambiguous=YES; title=view; }
+        if (DY778LuckyFanDialogBody(text)) { if (message && message!=view) ambiguous=YES; message=view; }
+        if ([text isEqual:@"取消"]) cancel=view;
+        return [text isEqual:@"确认并不再提醒"] ? @"fanConfirm" : nil;
+    };
+    BOOL priced=NO, fanLabel=NO, costText=NO;
     NSMutableArray *targets = [NSMutableArray new], *views = [NSMutableArray arrayWithObject:panel];
     NSMutableArray *lynxViews = [NSMutableArray new]; NSHashTable *seen = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
     Class lynxClass = NSClassFromString(@"LynxView"); NSUInteger count = 0;
     while (views.count && count++ < 650) {
         UIView *view = views.lastObject; [views removeLastObject];
         if (!DY778LuckyVisibleInPanel(view,panel)) continue;
+        if ([view isKindOfClass:WKWebView.class]) continue;
         if (lynxClass && [view isKindOfClass:lynxClass]) { [lynxViews addObject:view]; continue; }
         [views addObjectsFromArray:view.subviews];
         NSString *text = DY778LuckyButtonText(DY778LuckyViewText(view));
-        if (DY778LuckyPaymentText(text)) *paymentRequired = YES;
+        if (fan && DY778LuckyFanCostLabel(text)) costText=YES;
+        if (DY778LuckyPaymentText(text,fan,follow,&priced,&fanLabel)) *paymentRequired = YES;
         DY778LuckyButtonKind kind = DY778LuckyClassifyButton(text.UTF8String);
         if (kind == DY778LuckyButtonSubmitted) *pageSubmitted = YES;
-        if (kind != DY778LuckyButtonJoin) continue;
+        NSString *step=confirming ? dialogStep(text,view) : DY778LuckyAction(text,fan,follow);
+        if (!step) continue;
         UIView *ancestor = view;
         for (NSUInteger depth = 0; ancestor && ancestor != panel && depth < 4; depth++, ancestor = ancestor.superview) {
             if (![ancestor isKindOfClass:UIControl.class]) continue;
             UIControl *control = (UIControl *)ancestor; UIControlEvents events = control.allControlEvents;
             UIControlEvents action = events & UIControlEventTouchUpInside ? UIControlEventTouchUpInside : events & UIControlEventPrimaryActionTriggered ? UIControlEventPrimaryActionTriggered : 0;
             if (!action || [seen containsObject:control]) break;
-            [seen addObject:control]; DY778LuckyJoinTarget *target = [DY778LuckyJoinTarget new]; target.control = control;
+            [seen addObject:control]; DY778LuckyJoinTarget *target = [DY778LuckyJoinTarget new]; target.step=step; target.explicitFanButton=[text containsString:@"加入粉丝团"] || [text containsString:@"加入主播粉丝团"]; target.control = control;
             target.view = control; target.controlEvent = action; target.enabled = control.enabled && control.userInteractionEnabled;
             [targets addObject:target]; break;
         }
     }
+    if (views.count) return @[];
     for (UIView *lynx in lynxViews) {
         id owner = DY778LiveObject(DY778LiveObject(lynx,@"templateRender"),@"uiOwner");
         id root = DY778LiveObject(owner,@"rootUI") ?: DY778LiveObject(DY778LiveObject(DY778LiveObject(lynx,@"rendererContext"),@"uiContext"),@"rootUI");
-        if (!root) continue;
+        if (!root) return @[];
         NSMutableArray *pending = [NSMutableArray arrayWithObject:root]; count = 0;
         while (pending.count && count++ < 1000) {
             id ui = pending.lastObject; [pending removeLastObject];
             id children = DY778LiveObject(ui,@"children"); if ([children isKindOfClass:NSArray.class]) [pending addObjectsFromArray:children];
             NSString *text = DY778LuckyLynxText(ui);
-            if (DY778LuckyPaymentText(text) && DY778LuckyVisibleInPanel(DY778LiveObject(ui,@"view"),panel)) *paymentRequired = YES;
+            UIView *textView=DY778LiveObject(ui,@"view");
+            id parent=ui;
+            for (NSUInteger depth=0; !textView && parent && depth<5; depth++) {
+                parent=DY778LiveObject(parent,@"parent");
+                textView=DY778LiveObject(parent,@"view");
+            }
+            if (!DY778LuckyVisibleInPanel(textView,panel)) continue;
+            if (fan && DY778LuckyFanCostLabel(text)) costText=YES;
+            if (DY778LuckyPaymentText(text,fan,follow,&priced,&fanLabel)) *paymentRequired=YES;
             DY778LuckyButtonKind kind = DY778LuckyClassifyButton(text.UTF8String);
-            if (kind == DY778LuckyButtonSubmitted && DY778LuckyVisibleInPanel(DY778LiveObject(ui,@"view"),panel)) *pageSubmitted = YES;
-            if (kind != DY778LuckyButtonJoin) continue;
+            if (kind == DY778LuckyButtonSubmitted) *pageSubmitted = YES;
+            NSString *step=confirming ? dialogStep(text,textView) : DY778LuckyAction(text,fan,follow);
+            if (!step) continue;
             id candidate = ui;
             for (NSUInteger depth = 0; candidate && candidate != root && depth < 5; depth++, candidate = DY778LiveObject(candidate,@"parent")) {
                 NSString *event = DY778LuckyLynxEvent(candidate); if (!event.length) continue;
                 UIView *view = DY778LiveObject(candidate,@"view");
                 if (!DY778LuckyVisibleInPanel(view,panel) || [seen containsObject:candidate]) break;
-                [seen addObject:candidate]; DY778LuckyJoinTarget *target = [DY778LuckyJoinTarget new];
+                [seen addObject:candidate]; DY778LuckyJoinTarget *target = [DY778LuckyJoinTarget new]; target.step=step; target.explicitFanButton=[text containsString:@"加入粉丝团"] || [text containsString:@"加入主播粉丝团"];
                 target.lynxUI = candidate; target.view = view; target.eventName = event; target.enabled = DY778LuckyLynxEnabled(candidate);
                 [targets addObject:target]; break;
             }
         }
+        if (pending.count) return @[];
+    }
+    if (confirming) {
+        if (!fan || follow || !title || !message || !cancel || ambiguous || *pageSubmitted || targets.count!=1) return @[];
+        UIView *button=[(DY778LuckyJoinTarget *)targets.firstObject view];
+        for (UIView *box=button.superview;box && box!=panel;box=box.superview) {
+            if ([title isDescendantOfView:box] && [message isDescendantOfView:box] && [cancel isDescendantOfView:box]) return targets;
+        }
+        return @[];
+    }
+
+    if (targets.count && fan && (!fanLabel || (!priced && (!verifiedFanPrice || costText)))) *paymentRequired=YES;
+    if (*pageSubmitted) return @[];
+    if (fan || follow) {
+        NSMutableArray *tasks=[NSMutableArray new];
+        for (DY778LuckyJoinTarget *target in targets) if (![target.step isEqual:@"join"]) [tasks addObject:target];
+        if (tasks.count) return tasks;
+        if (fan && !priced && (targets.count!=1 || ![(DY778LuckyJoinTarget *)targets.firstObject explicitFanButton])) return @[];
     }
     return targets;
 }
@@ -408,35 +647,152 @@ static BOOL DY778LuckyActivateTarget(DY778LuckyJoinTarget *target, UIView *panel
     return YES;
 }
 
-// DY778_JS_BEGIN
+BOOL DY778LuckyDismissLynxMiss(UIView *panel,NSString *room,unsigned mask) {
+    NSString *url=DY778LiveString(DY778LiveObject(panel,@"url"));
+    NSURLComponents *parts=[NSURLComponents componentsWithString:url ?: @""];
+    for (NSURLQueryItem *item in parts.queryItems)
+        if ([@[@"room_id",@"roomId",@"roomID",@"room_id_str"] containsObject:item.name] && ![room isEqual:item.value]) return NO;
+    BOOL superPanel=[[parts.path stringByAppendingString:@"/"] containsString:@"/fe_lynx_ecommerce_lottery/result_panel/"];
+    id owner=DY778LiveObject(DY778LiveObject(panel,@"templateRender"),@"uiOwner");
+    id root=DY778LiveObject(owner,@"rootUI") ?: DY778LiveObject(DY778LiveObject(DY778LiveObject(panel,@"rendererContext"),@"uiContext"),@"rootUI");
+    if (!root) return NO;
+    NSMutableArray *pending=[NSMutableArray arrayWithObject:root];
+    NSMutableString *text=[NSMutableString new];
+    DY778LuckyJoinTarget *best=nil;
+    int rank=0; BOOL ambiguous=NO;
+    for (NSUInteger count=0;pending.count && count<900;count++) {
+        id ui=pending.lastObject; [pending removeLastObject];
+        id children=DY778LiveObject(ui,@"children");
+        if ([children isKindOfClass:NSArray.class]) [pending addObjectsFromArray:children];
+        NSString *label=DY778LuckyLynxText(ui);
+        if (!label.length) continue;
+        UIView *view=nil; id node=ui;
+        for (unsigned i=0;node && i<5 && !view;i++,node=DY778LiveObject(node,@"parent")) view=DY778LiveObject(node,@"view");
+        if (!DY778LuckyVisibleInPanel(view,panel)) continue;
+        [text appendString:label];
+        int priority=DY778DrawButtonRank(label);
+        if (!priority || priority<rank) continue;
+        // 文本可能是虚拟节点，只在相邻父节点中找对应的点击事件。
+        node=ui;
+        for (unsigned i=0;node && node!=root && i<5;i++,node=DY778LiveObject(node,@"parent")) {
+            if (!DY778LuckyLynxEnabled(node)) break;
+            NSString *event=DY778LuckyLynxEvent(node);
+            if (!event.length) continue;
+            UIView *button=DY778LiveObject(node,@"view");
+            if (!DY778LuckyVisibleInPanel(button,panel) || button.bounds.size.height>160 || !DY778DrawHit(button)) break;
+            if (rank==priority) { if (best.lynxUI!=node) ambiguous=YES; break; }
+            rank=priority; ambiguous=NO;
+            best=[DY778LuckyJoinTarget new]; best.lynxUI=node; best.view=button; best.enabled=YES; best.eventName=event;
+            break;
+        }
+    }
+    if (pending.count || !best || ambiguous || !(mask&DY778DrawCategory(text,superPanel))) return NO;
+    return DY778LuckyActivateTarget(best,panel,^{});
+}
+
 static NSString *const DY778LuckyJoinFunction =
 @"function(spec){"
 @"'use strict';"
 @"if(Date.now()>spec.deadline||document.hidden)return 'inactive';"
 @"if(window.__cgnLuckyCancelled&&window.__cgnLuckyCancelled[spec.token])return 'cancelled';"
-@"var root=document.querySelector('.lottery-join-panel-btn');if(!root)return 'page-missing';"
+@"function visibleText(el){return typeof el.innerText==='string'?el.innerText:(el.textContent||'');}"
+@"function visible(b){if(!b.getClientRects)return true;var s=getComputedStyle(b);return b.getClientRects().length&&s.display!=='none'&&s.visibility!=='hidden'&&s.opacity!=='0';}"
+@"var body=document.body,root=document.querySelector('.lottery-join-panel-btn');"
+@"if(root&&!visible(root))root=null;"
+@"if(!root&&spec.ownerBound&&body&&(/福袋|抽奖/.test(visibleText(body))||(spec.fanPrice&&/加入(?:主播)?粉丝团/.test(visibleText(body)))))root=body;"
+@"if(!root)return 'page-missing';"
 @"var address=String(location.href),url;try{url=new URL(address);}catch(e){}"
 @"function get(names){if(!url)return '';var hash=url.hash||'';var h=new URLSearchParams(hash.indexOf('?')>=0?hash.slice(hash.indexOf('?')+1):hash.replace(/^#/,''));for(var i=0;i<names.length;i++){var v=url.searchParams.get(names[i])||h.get(names[i]);if(v)return v;}return '';}"
-@"var room=get(['room_id','roomId','room_id_str'])||root.getAttribute('data-room-id');"
-@"var lottery=get(['lottery_id','lotteryId','lottery_id_str'])||root.getAttribute('data-lottery-id');"
+@"var room=get(['room_id','roomId','room_id_str','roomIdStr']),lottery=get(['lottery_id','lotteryId','lottery_id_str','lotteryIdStr']);"
+@"function conflicts(el){if(!el||!el.getAttribute)return false;var r=el.getAttribute('data-room-id'),l=el.getAttribute('data-lottery-id');return !!((r&&r!==spec.room)||(l&&l!==spec.lottery));}"
+@"if(conflicts(root)||conflicts(body))return 'context';"
+@"room=room||root.getAttribute('data-room-id');lottery=lottery||root.getAttribute('data-lottery-id');"
 @"if((room&&String(room)!==spec.room)||(lottery&&String(lottery)!==spec.lottery))return 'context';"
 @"if((!room||!lottery)&&!spec.ownerBound&&!spec.requestBound)return 'context';"
 @"function label(b){return (b.textContent||'').replace(/\\s+/g,'');}"
 @"function join(t){return /^(免费)?(立即|一键|点击)?(参与|报名)(抽奖|福袋)?$/.test(t);}"
 @"function done(t){return /^(已参与|参与成功|已参与福袋|等待开奖|报名成功)$/.test(t);}"
-@"var buttons=Array.prototype.slice.call(root.querySelectorAll('.lottery-button')).filter(function(b){var s=getComputedStyle(b);return b.getClientRects().length&&s.display!=='none'&&s.visibility!=='hidden'&&s.opacity!=='0';});"
-@"var matches=buttons.filter(function(b){return join(label(b));});"
-@"if(!matches.length){if(buttons.some(function(b){return done(label(b));}))return 'already';return buttons.length?'manual':'waiting';}"
-@"if(matches.length!==1)return 'waiting';var btn=matches[0];"
-@"if(/(?:支付|扣除|消耗|花费)\\s*[0-9一二三四五六七八九十]+\\s*(?:钻石|抖币|元)/.test(root.textContent||''))return 'manual';"
+@"var selector='.lottery-button,button,[role=button]';"
+@"var commandOnly=spec.ownerBound&&spec.phraseSubmitted&&!spec.fan&&!spec.follow;"
+@"if((spec.fan||spec.afterFan||commandOnly)&&spec.ownerBound)selector+=',.lottery-join-panel-btn,[class*=btn],[class*=button],[class*=Btn],[class*=Button],[onclick]';"
+@"var buttons=Array.prototype.slice.call(root.querySelectorAll(selector)).filter(visible);"
+@"if((spec.fan||spec.afterFan||commandOnly)&&root!==body&&root.matches&&root.matches(selector)&&visible(root))buttons.push(root);"
+@"var fan=!!spec.fan,follow=!!spec.follow;"
+@"if((fan||follow)&&!spec.ownerBound)return 'context';"
+@"function action(t){"
+@" if(spec.confirmFan)return t==='确认并不再提醒'?'fanConfirm':'';"
+@" if(fan)t=t.replace(/1钻石/g,'1钻').replace(/^加入主播粉丝团/,'加入粉丝团');"
+@" if(follow&&/^(关注主播|去关注|关注)$/.test(t))return 'follow';"
+@" if(follow&&!fan&&/^(关注并参与|关注主播并参与|关注主播立即参与|关注并参与福袋)$/.test(t))return 'join';"
+@" if(fan&&!follow&&/^(去加入粉丝团|加入主播粉丝团|加入粉丝团|1钻加入粉丝团|加入粉丝团(需?1钻|（(?:需(?:支付)?)?1钻）|\\((?:需(?:支付)?)?1钻\\)))$/.test(t))return 'fan';"
+@" if(fan&&!follow&&/^(加入粉丝团立即参与|1钻加入粉丝团并参与|加入粉丝团并参与(福袋|1钻|（需?1钻）|\\(需?1钻\\))?)$/.test(t))return 'join';"
+@" return !(fan&&follow)&&join(t)?'join':'';"
+@"}"
+@"function confirmButton(){"
+@" if(!fan||follow||!spec.ownerBound||!body)return null;"
+@" var options=Array.prototype.slice.call(body.querySelectorAll(selector+',div,span')).filter(function(b){return label(b)==='确认并不再提醒'&&visible(b);});"
+@" var result=[];"
+@" options.forEach(function(b){"
+@"  if(options.some(function(c){return c!==b&&b.contains&&b.contains(c);}))return;"
+@"  var target=b;"
+@"  for(var node=b,d=0;node&&d<10;node=node.parentElement,d++){"
+@"   if(conflicts(node)||!visible(node))return;"
+@"   var t=visibleText(node).replace(/\\s+/g,'');"
+@"   if(t==='确认并不再提醒'&&node.matches&&node.matches(selector))target=node;"
+@"   if(/^确认支付主播设置仅粉丝团成员参与本次福袋[，,]确认一键支付1钻石加入粉丝团吗[？?]?取消确认并不再提醒$/.test(t)){result.push(target);return;}"
+@"  }"
+@" });"
+@" return result.length===1?result[0]:null;"
+@"}"
+@"if(spec.confirmFan){var confirm=confirmButton();if(!confirm)return 'confirm-wait';buttons=[confirm];}"
+@"else if(buttons.some(function(b){return done(label(b));}))return 'already';"
+@"var matches=buttons.filter(function(b){return action(label(b));}).filter(function(b,i,all){return !all.some(function(c){return b!==c&&b.contains&&b.contains(c);});});"
+@"if(!spec.confirmFan&&fan&&spec.fanPrice&&spec.ownerBound&&!matches.some(function(b){return action(label(b))==='fan';})){"
+@" var exact=Array.prototype.slice.call(root.querySelectorAll('div,span')).filter(function(b){return /^加入(?:主播)?粉丝团[（(]1钻石?[）)]$/.test(label(b))&&visible(b);});"
+@" var inners=exact.filter(function(b){return !exact.some(function(c){return b!==c&&b.contains&&b.contains(c);});});"
+@" if(inners.length)matches=inners;"
+@"}"
+@"var tasks=matches.filter(function(b){return action(label(b))!=='join';});"
+@"if(tasks.length)matches=tasks;"
+@"if(!spec.confirmFan&&fan&&spec.hasPhrase&&buttons.some(function(b){return /^(去发表评论|去评论|发送评论)$/.test(label(b));}))return 'waiting';"
+@"if(commandOnly&&buttons.some(function(b){return /^(去发表评论|去评论|发送评论|评论并参与|发送口令并参与)$/.test(label(b));}))return 'waiting';"
+@"if(!matches.length)return buttons.length?'manual':'waiting';"
+@"if(matches.length!==1)return 'waiting';"
+@"var btn=matches[0],step=action(label(btn));"
+@"for(var p=btn;p;p=p.parentElement)if(conflicts(p))return 'context';"
+@"if(btn.disabled||btn.getAttribute('aria-disabled')==='true'||btn.isConnected===false)return 'waiting';"
+@"if((fan||commandOnly)&&btn.closest&&btn.closest('[disabled],[aria-disabled=true]'))return 'waiting';"
+@"if(!spec.confirmFan){"
+@"var text=visibleText(commandOnly&&body?body:root).replace(/\\s+/g,'').replace(/(?:共|总)(?:计)?[0-9,]+钻石?/g,'').replace(/(?:发送评论|评论口令)[：:][^\\n]*?(?:已达成|未达成)/g,''),priced=false;"
+@"if(/送礼后|需送礼|赠送礼物|需充值|需购买|续灯|续费|升级灯牌|需升级|需开通/.test(text))return 'manual';"
+@"if(!follow&&/需关注主播|关注(?:主播)?(?:并|立即)参与|去关注/.test(text))return 'manual';"
+@"if(!fan&&/需加入粉丝团|去加入粉丝团|加入粉丝团(?:并|立即)参与/.test(text))return 'manual';"
+@"var costs=/(?:需(?:要)?|本次|本场|支付|扣除|消耗|花费|消费|付费|使用|加入(?:主播)?粉丝团(?:并参与)?[（(]?|^)([0-9.一二三四五六七八九十]+)(钻石?|抖币|元)|([0-9.一二三四五六七八九十]+)(钻石?|抖币|元)(?=加入|参与)/g,match;"
+@"while((match=costs.exec(text))){"
+@" if(!fan||(match[1]||match[3])!=='1'||!/^钻/.test(match[2]||match[4]))return 'manual';"
+@" priced=true;"
+@"}"
+@"var modelPrice=spec.fanPrice&&/加入(?:主播)?粉丝团/.test(label(btn))&&!/[钻币元]/.test(text);"
+@"if(fan&&((!priced&&!modelPrice)||!/加入(?:主播)?粉丝团/.test(text)||/免费参与/.test(text)))return 'manual';"
+@"}"
 @"if(spec.hasPhrase&&!spec.phraseSubmitted)return 'waiting';"
-@"if(btn.disabled||btn.getAttribute('aria-disabled')==='true')return 'waiting';"
-@"var seen=window.__cgnLuckyClicked||(window.__cgnLuckyClicked=Object.create(null));var state=seen[spec.token];"
-@"if(state&&(state===true||state.count>=3||Date.now()-state.at<2500))return 'submitted';"
-@"seen[spec.token]={count:state?state.count+1:1,at:Date.now()};"
-@"try{btn.click();if(!document.hidden&&Date.now()<=spec.deadline&&String(location.href)===address&&!(window.__cgnLuckyCancelled&&window.__cgnLuckyCancelled[spec.token]))btn.dispatchEvent(new Event('touchend',{bubbles:true}));return 'clicked';}catch(e){return 'click-error';}"
+@"if(spec.joinSubmitted&&!spec.confirmFan)return 'submitted';"
+@"var seen=window.__cgnLuckyClicked||(window.__cgnLuckyClicked=Object.create(null));"
+@"var key=step==='join'?spec.token:spec.token+'/'+step;"
+@"if(seen[key])return step==='join'?'submitted':'waiting';"
+@"if(fan||follow){"
+@" if(!spec.commit){window.__dy778LuckyReady={key:key,btn:btn,label:label(btn),address:address};return 'ready:'+step;}"
+@" var ready=window.__dy778LuckyReady;"
+@" if(spec.commit!==step||!ready||ready.key!==key||ready.btn!==btn||ready.label!==label(btn)||ready.address!==address)return 'manual';"
+@" delete window.__dy778LuckyReady;"
+@"}"
+@"seen[key]=true;"
+@"try{"
+@" btn.click();"
+@" if(!commandOnly&&!fan&&!follow&&!document.hidden&&Date.now()<=spec.deadline&&String(location.href)===address&&!(window.__cgnLuckyCancelled&&window.__cgnLuckyCancelled[spec.token]))btn.dispatchEvent(new Event('touchend',{bubbles:true}));"
+@" return 'clicked';"
+@"}catch(e){return 'click-error';}"
 @"}";
-// DY778_JS_END
 
 @class DY778LuckyCoordinator, DY778LuckyPanelController;
 @interface DY778LuckyCard : UIControl
@@ -488,11 +844,28 @@ typedef NS_ENUM(NSUInteger, DY778LuckyPhase) {
 @property(nonatomic) NSTimeInterval eligibilityCheckedAt;
 @property(nonatomic) BOOL eligibilityPending;
 @property(nonatomic) BOOL requiresFans;
+@property(nonatomic) BOOL requiresFollow;
+@property(nonatomic) BOOL needsFollow;
+@property(nonatomic) BOOL needsFanJoin;
+@property(nonatomic) BOOL fanPriceInConditions;
+@property(nonatomic) NSUInteger taskRechecks;
 @property(nonatomic) BOOL fanEligibilityKnown;
 @property(nonatomic) BOOL eligibilityBlocked;
 @property(nonatomic) DY778LuckyEligibilityNotice eligibilityNotice;
 @property(nonatomic) NSUInteger eligibilityGeneration;
 @property(nonatomic) NSUInteger eligibilitySession;
+@property(nonatomic, strong) id detailLottery;
+@property(nonatomic, weak) id detailStore;
+@property(nonatomic, weak) id detailFragment;
+@property(nonatomic, strong) id detailSource;
+@property(nonatomic, copy) NSArray *detailSourceConditions;
+@property(nonatomic, copy) NSString *detailKey;
+@property(nonatomic) NSUInteger detailSession;
+@property(nonatomic) NSUInteger detailGeneration;
+@property(nonatomic) NSUInteger detailAttempts;
+@property(nonatomic) NSTimeInterval detailRequestedAt;
+@property(nonatomic) BOOL detailPending;
+@property(nonatomic) BOOL conditionsPending;
 @property(nonatomic, strong) UIViewController *quietController;
 @property(nonatomic, strong) DY778LuckyQuietHostController *quietParent;
 @property(nonatomic, strong) id quietPanel;
@@ -510,7 +883,6 @@ typedef NS_ENUM(NSUInteger, DY778LuckyPhase) {
 @property(nonatomic) BOOL discovering;
 @property(nonatomic) BOOL needsManualConditions;
 @property(nonatomic) BOOL pendingManual;
-@property(nonatomic) NSTimeInterval lastToastTime;
 @property(nonatomic, strong) NSMapTable<NSString *, id> *fragments;
 @property(nonatomic, strong) NSMapTable<NSString *, id> *comments;
 @property(nonatomic, copy) NSString *roomID;
@@ -521,6 +893,7 @@ typedef NS_ENUM(NSUInteger, DY778LuckyPhase) {
 @property(nonatomic, copy) NSString *phrase;
 @property(nonatomic, copy) NSString *restriction;
 @property(nonatomic, copy) NSString *announcedKey;
+@property(nonatomic) BOOL discoveryDismissedInRoom;
 @property(nonatomic, copy) NSString *attemptedKey;
 @property(nonatomic) NSUInteger attemptedSession;
 @property(nonatomic, weak) WKWebView *activeWebView;
@@ -528,8 +901,13 @@ typedef NS_ENUM(NSUInteger, DY778LuckyPhase) {
 @property(nonatomic, strong) NSHashTable<WKWebView *> *webCandidates;
 @property(nonatomic, weak) UIWindowScene *requestScene;
 @property(nonatomic) NSUInteger probeIndex;
+@property(nonatomic, strong) NSMapTable<WKWebView *, NSNumber *> *probeOrder;
+@property(nonatomic) NSUInteger evaluationSerial;
+@property(nonatomic) BOOL pageReloaded;
 @property(nonatomic, copy) NSString *lastProbeStatus;
 @property(nonatomic, copy) NSString *activeWebToken;
+@property(nonatomic, copy) NSString *fanAttemptToken;
+@property(nonatomic, weak) UIView *fanAttemptPanel;
 @property(nonatomic, strong) NSTimer *timer;
 @property(nonatomic, strong) DY778LuckyCard *card;
 @property(nonatomic, weak) DY778LuckyPanelController *panel;
@@ -539,10 +917,19 @@ typedef NS_ENUM(NSUInteger, DY778LuckyPhase) {
 @property(nonatomic) NSUInteger session;
 @property(nonatomic) NSUInteger pollGeneration;
 @property(nonatomic) BOOL openedPanelByAssistant;
-@property(nonatomic, weak) id openedPanel;
+
+@property(nonatomic, strong) id openedPanel;
 @property(nonatomic) NSTimeInterval presentationDeadline;
 @property(nonatomic) BOOL roomInactive;
+@property(nonatomic) NSTimeInterval enteredAt;
 @property(nonatomic) NSUInteger commentRetries;
+@property(nonatomic) BOOL commentReceiptPending;
+@property(nonatomic, weak) id ownedCommentOwner;
+@property(nonatomic, weak) UIView *ownedCommentPanel;
+@property(nonatomic, weak) id ownedCommentContext;
+@property(nonatomic) NSUInteger ownedCommentGeneration;
+@property(nonatomic) NSUInteger ownedCommentSession;
+@property(nonatomic) BOOL officialContinuation;
 @property(nonatomic) NSUInteger confirmationRefreshes;
 @property(nonatomic) NSTimeInterval confirmationRefreshedAt;
 @property(nonatomic) NSTimeInterval deadline;
@@ -552,6 +939,7 @@ typedef NS_ENUM(NSUInteger, DY778LuckyPhase) {
 @property(nonatomic) BOOL backgrounded;
 @property(nonatomic) BOOL evaluating;
 @property(nonatomic) BOOL joinActionSent;
+@property(nonatomic) NSTimeInterval taskRecheckAt;
 @property(nonatomic) BOOL openingAuthorized;
 + (instancetype)shared;
 - (void)enterHost:(UIViewController *)host;
@@ -563,6 +951,9 @@ typedef NS_ENUM(NSUInteger, DY778LuckyPhase) {
 - (void)synchronizeCountdown;
 - (void)nativeClockUpdated:(id)store;
 - (BOOL)phraseAuthorized;
+- (id)commentPanelOwner;
+- (void)captureCommentPanelFrom:(id)owner previous:(id)previous;
+- (void)closeConfirmedCommentPanel;
 - (void)observeComponent:(id)component comment:(BOOL)isComment service:(BOOL)service;
 - (void)announce:(NSString *)stage message:(NSString *)message;
 - (void)recordStage:(NSString *)stage message:(NSString *)message;
@@ -572,6 +963,7 @@ typedef NS_ENUM(NSUInteger, DY778LuckyPhase) {
 - (void)leaveHost:(UIViewController *)host;
 - (void)suspendHost:(UIViewController *)host;
 - (BOOL)ownsVisiblePanel;
+- (BOOL)officialPanelVisible;
 - (void)considerAutoJoin;
 - (void)bindFragment:(id)fragment comment:(BOOL)isComment;
 - (void)unbindFragment:(id)fragment comment:(BOOL)isComment;
@@ -586,6 +978,9 @@ typedef NS_ENUM(NSUInteger, DY778LuckyPhase) {
 - (void)resetEligibility;
 - (void)refreshFanEligibility;
 - (BOOL)eligibilityAllowsJoin;
+- (void)resetDetails;
+- (id)conditionLottery;
+- (void)refreshConditions;
 - (BOOL)quietRequestValid;
 - (BOOL)attachQuietController:(UIViewController *)controller router:(id)router schema:(id)schema context:(id)context completion:(id)completion;
 - (void)captureQuietPanel:(id)panel;
@@ -638,6 +1033,12 @@ static UIColor *DY778LuckyButtonTitleColor(void) {
     }];
 }
 @implementation DY778LuckyCard
+- (void)setHidden:(BOOL)hidden {
+    [super setHidden:DY778LiveEntryHidden(self,hidden,@"lucky.entry",self.symbol.image,self.detailLabel.text)];
+    DY778LiveEntryRefreshPlayback(self.symbol);
+    DY778LiveEntryDockRefresh(self);
+}
+- (void)didMoveToSuperview { [super didMoveToSuperview]; DY778LiveEntryRefresh(self); }
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.94];
@@ -656,20 +1057,40 @@ static UIColor *DY778LuckyButtonTitleColor(void) {
         self.detailLabel.adjustsFontSizeToFitWidth = YES; self.detailLabel.minimumScaleFactor = 0.85;
         for (UIView *view in @[self.symbol, self.nameLabel, self.detailLabel]) { view.userInteractionEnabled = NO; [self addSubview:view]; }
         [self addTarget:self action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
-        [self addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(panned:)]];
+        UIPanGestureRecognizer *drag=[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(panned:)];
+        drag.maximumNumberOfTouches=1; [self addGestureRecognizer:drag];
         [self addGestureRecognizer:[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(held:)]];
         self.isAccessibilityElement = YES; self.accessibilityTraits = UIAccessibilityTraitButton;
         self.accessibilityHint = @"点按打开福袋，长按展开或收起，也可拖动位置";
     }
     return self;
 }
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    DY778LiveEntryDockRefresh(self);
+    UIGestureRecognizer *drag=self.gestureRecognizers.firstObject;
+    if (!drag) return;
+    for (UIView *parent=self.superview;parent;parent=parent.superview)
+        for (UIGestureRecognizer *gesture in parent.gestureRecognizers)
+            if ([gesture isKindOfClass:UIPanGestureRecognizer.class] && ((UIPanGestureRecognizer *)gesture).minimumNumberOfTouches==1)
+                [gesture requireGestureRecognizerToFail:drag];
+}
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
     BOOL compact = DY778Bool(@"lucky.compact");
-    self.symbol.frame = compact ? CGRectMake((w-19)/2,6,19,19) : CGRectMake(10,(h-20)/2,20,20);
+    DY778LiveEntryApplyAppearance(self,@"lucky.entry");
+    UIImage *custom=DY778LiveEntryCustomizedIcon(@"lucky.entry",nil);
+    BOOL iconOnly=DY778LiveEntryTextHidden(@"lucky.entry");
+    CGFloat scale=DY778LiveEntryIconScale(@"lucky.entry");
+    CGFloat side=(iconOnly ? (compact ? 40 : 34) : compact ? 19 : 20)*scale;
+    CGFloat x=iconOnly || compact ? (w-side)/2 : 10;
+    CGFloat y=!iconOnly && compact ? (h-15-side)/2 : (h-side)/2;
+    CGRect iconFrame=CGRectMake(x,y,side,side);
+    DY778LiveEntryLayoutIcon(self.symbol,custom,iconFrame,NO);
     self.nameLabel.hidden = YES;
-    self.detailLabel.frame = compact ? CGRectMake(2,28,w-4,13) : CGRectMake(37,(h-18)/2,w-43,18);
+    self.detailLabel.hidden = iconOnly;
+    self.detailLabel.frame = compact ? CGRectMake(2,h-18,w-4,13) : CGRectMake(17+side,(h-18)/2,MAX(0,w-23-side),18);
     self.detailLabel.textAlignment = compact ? NSTextAlignmentCenter : NSTextAlignmentLeft;
     self.detailLabel.font = [UIFont monospacedDigitSystemFontOfSize:compact ? 9 : 12 weight:UIFontWeightSemibold];
     self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.bounds cornerRadius:20].CGPath;
@@ -677,10 +1098,12 @@ static UIColor *DY778LuckyButtonTitleColor(void) {
 - (void)refresh {
     DY778LuckyCoordinator *c = self.coordinator;
     self.symbol.tintColor = DY778LuckyLiveAccent();
+    [self setNeedsLayout];
     NSInteger seconds = MAX(0,(NSInteger)ceil(c.deadline-CACurrentMediaTime()));
     self.detailLabel.text = c.paused ? @"已暂停" : c.lotteryID.length && c.deadline > 0 && c.phase != DY778LuckyEnded ?
         [NSString stringWithFormat:@"%02ld:%02ld",(long)(seconds/60),(long)(seconds%60)] : @"福袋";
     self.accessibilityLabel = [NSString stringWithFormat:@"DY778福袋，%@，%@", c.status ?: @"等待福袋", [c countdown]];
+    DY778LiveEntryRefresh(self);
 }
 - (void)held:(UILongPressGestureRecognizer *)gesture {
     if (gesture.state != UIGestureRecognizerStateBegan) return;
@@ -690,6 +1113,7 @@ static UIColor *DY778LuckyButtonTitleColor(void) {
 - (void)tapped { [self.coordinator presentFrom:self.coordinator.host]; }
 - (void)panned:(UIPanGestureRecognizer *)gesture {
     UIView *parent = self.superview; if (!parent) return;
+    if (gesture.state==UIGestureRecognizerStateBegan) DY778LiveEntryInteract(self,YES);
     CGPoint delta = [gesture translationInView:parent];
     CGRect available = UIEdgeInsetsInsetRect(parent.bounds, parent.safeAreaInsets);
     available = CGRectInset(available, 10, 10);
@@ -697,9 +1121,12 @@ static UIColor *DY778LuckyButtonTitleColor(void) {
     frame.origin.x = fmax(CGRectGetMinX(available), fmin(frame.origin.x, CGRectGetMaxX(available) - frame.size.width));
     frame.origin.y = fmax(CGRectGetMinY(available), fmin(frame.origin.y, CGRectGetMaxY(available) - frame.size.height));
     self.frame = frame; [gesture setTranslation:CGPointZero inView:parent];
-    if (gesture.state == UIGestureRecognizerStateEnded) {
-        frame.origin.x = CGRectGetMidX(frame) < CGRectGetMidX(available) ? CGRectGetMinX(available) : CGRectGetMaxX(available)-frame.size.width;
-        [UIView animateWithDuration:0.18 animations:^{ self.frame = frame; }];
+    if (gesture.state == UIGestureRecognizerStateEnded || gesture.state == UIGestureRecognizerStateCancelled || gesture.state == UIGestureRecognizerStateFailed) {
+        DY778LiveEntryInteract(self,NO);
+        frame=DY778LiveEntrySnap(frame,available);
+        frame=DY778LiveOverlayAvoidOverlap(self,frame);
+        if (CGRectIsEmpty(frame)) { self.hidden=YES; return; }
+        DY778LiveEntryPlace(self,frame,YES);
         [DY778Preferences() setDouble:frame.origin.x / fmax(1, parent.bounds.size.width) forKey:@"lucky.cardX"];
         [DY778Preferences() setDouble:frame.origin.y / fmax(1, parent.bounds.size.height) forKey:@"lucky.cardY"];
     }
@@ -799,7 +1226,9 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     actions.axis = UILayoutConstraintAxisVertical; actions.spacing = 4; actions.translatesAutoresizingMaskIntoConstraints = NO; [card addSubview:actions];
     UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem]; close.translatesAutoresizingMaskIntoConstraints = NO;
     [close setImage:[UIImage systemImageNamed:@"xmark"] forState:UIControlStateNormal]; close.tintColor = UIColor.secondaryLabelColor;
-    close.accessibilityLabel = @"关闭福袋弹窗"; [close addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside]; [card addSubview:close];
+    close.accessibilityLabel = @"关闭福袋弹窗";
+
+    [close addTarget:self action:@selector(dismissDiscoveryPrompt) forControlEvents:UIControlEventTouchUpInside]; [card addSubview:close];
     NSLayoutConstraint *width = [card.widthAnchor constraintEqualToConstant:304]; width.priority = 999;
     NSLayoutConstraint *bodyHeight = [scroll.heightAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.heightAnchor]; bodyHeight.priority = 749;
     [NSLayoutConstraint activateConstraints:@[width,bodyHeight,
@@ -854,7 +1283,7 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     NSMutableAttributedString *details = [[NSMutableAttributedString alloc] initWithString:@""];
     [numberedConditions enumerateObjectsUsingBlock:^(NSString *line, NSUInteger index, BOOL *stop) {
         NSInteger highlight = [c.conditionHighlights[c.conditionLines[index]] integerValue];
-        UIColor *color = highlight == 2 ? UIColor.systemGreenColor : highlight == 1 ? UIColor.systemOrangeColor : UIColor.labelColor;
+        UIColor *color = highlight == 3 ? UIColor.systemRedColor : highlight == 2 ? UIColor.systemGreenColor : highlight == 1 ? UIColor.systemOrangeColor : UIColor.labelColor;
         UIFont *font = highlight ? [[UIFontMetrics metricsForTextStyle:UIFontTextStyleSubheadline] scaledFontForFont:[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold] maximumPointSize:21] : self.detailLabel.font;
         [details appendAttributedString:[[NSAttributedString alloc] initWithString:[(index ? @"\n" : @"") stringByAppendingString:line] attributes:@{NSForegroundColorAttributeName:color,NSFontAttributeName:font}]];
     }];
@@ -866,7 +1295,7 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
         pending ? c.status : c.needsManualConditions ? c.restriction : c.phrase.length ? @"参与时发送上方口令一次" : @"";
     self.modeLabel.text = note; self.modeLabel.hidden = !note.length;
     NSString *title = c.paused ? @"继续本场助手" : c.phase == DY778LuckyJoined ? @"已参与 · 等待开奖" :
-        pending ? @"正在参与…" : c.needsManualConditions ? (c.eligibilityPending ? @"正在核对条件…" : @"本场不自动参与") : @"一键参与";
+        pending ? @"正在参与…" : c.needsManualConditions ? (c.eligibilityPending || c.conditionsPending ? @"正在核对条件…" : @"本场不自动参与") : @"一键参与";
     [self.joinButton setTitle:title forState:UIControlStateNormal];
     self.joinButton.enabled = available && DY778Bool(@"lucky.enabled") && !pending && !c.needsManualConditions && c.phase != DY778LuckyJoined;
     self.joinButton.alpha = self.joinButton.enabled ? 1 : 0.55;
@@ -879,6 +1308,14 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     NSString *key = [c key]; NSMutableDictionary *entry = [c.history[key] mutableCopy] ?: [NSMutableDictionary new];
     entry[@"muted"] = @YES; entry[@"time"] = @(NSDate.date.timeIntervalSince1970); c.history[key] = entry;
     [DY778Preferences() setObject:c.history forKey:@"lucky.handled"]; [self close];
+}
+- (void)dismissDiscoveryPrompt {
+    DY778LuckyCoordinator *c = self.coordinator;
+    if (self.discoveryPrompt && self.liveBound && c.session == self.boundSession) {
+        c.discoveryDismissedInRoom = YES;
+        DY778ShowToast(@"lucky", @"当前直播间不再弹出福袋提醒", NO, NO);
+    }
+    [self close];
 }
 - (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
 - (void)join {
@@ -898,6 +1335,11 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
 }
 - (instancetype)init {
     if ((self = [super init])) {
+
+        if ([DY778Preferences() boolForKey:@"lucky.promptDismissed"]) {
+            [DY778Preferences() setBool:YES forKey:@"lucky.prompt"];
+            [DY778Preferences() removeObjectForKey:@"lucky.promptDismissed"];
+        }
         _fragments = [NSMapTable strongToWeakObjectsMapTable]; _comments = [NSMapTable strongToWeakObjectsMapTable];
         _seenFragments = [NSHashTable weakObjectsHashTable]; _seenComments = [NSHashTable weakObjectsHashTable];
         _commentServices = [NSMapTable strongToWeakObjectsMapTable]; _toastKeys = [NSMutableSet new];
@@ -912,9 +1354,11 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
         _backgrounded = UIApplication.sharedApplication.applicationState != UIApplicationStateActive;
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(background) name:UIApplicationWillResignActiveNotification object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(foreground) name:UIApplicationDidBecomeActiveNotification object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(overlaysChanged:) name:DY778LiveOverlaysVisibilityDidChangeNotification object:nil];
         [self pruneHistory];
     } return self;
 }
+- (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
 - (NSString *)key {
     if (!self.roomID.length || !self.lotteryID.length) return nil;
     return [NSString stringWithFormat:@"%@/%@/%@", self.accountID.length ? self.accountID : @"local", self.roomID, self.lotteryID];
@@ -938,7 +1382,9 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     entry[@"time"] = @(NSDate.date.timeIntervalSince1970);
     if (stage) entry[@"stage"] = stage;
     if ([@[@"submitted", @"joined"] containsObject:stage]) entry[@"submitted"] = @YES;
+    if ([stage isEqual:@"fan"] || [stage isEqual:@"fanConfirm"] || [stage isEqual:@"follow"]) entry[stage]=@YES;
     if (phrase) entry[@"phrase"] = @YES;
+    if ([stage isEqual:@"phrase-confirmed"]) entry[@"phraseConfirmed"] = @YES;
     self.history[key] = entry; [self pruneHistory];
     [DY778Preferences() setObject:self.history forKey:@"lucky.handled"];
 }
@@ -963,11 +1409,22 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     record[@"roomTitle"] = self.roomTitle ?: @"直播间"; record[@"prize"] = self.prizeTitle ?: @"福袋";
     record[@"conditions"] = self.conditionLines ?: @[]; record[@"updated"] = @(now);
     NSMutableArray *events = [record[@"events"] mutableCopy] ?: [NSMutableArray new];
-    if (![record[@"stage"] isEqual:stage]) {
+    NSDictionary *last = events.lastObject;
+    if (![last[@"message"] isEqual:message] || now - [last[@"time"] doubleValue] >= 30) {
         [events addObject:@{@"stage": stage, @"message": message ?: @"", @"time": @(now)}];
         while (events.count > 20) [events removeObjectAtIndex:0];
     }
-    if ([stage isEqual:@"joined"]) record[@"confirmed"] = @YES;
+    if ([stage isEqual:@"joined"]) {
+        record[@"confirmed"] = @YES;
+        if (DY778Bool(@"lucky.drawReminder")) {
+            id room=DY778Read(self.fragment,@"room") ?: DY778Read(DY778Read(self.fragment,@"store"),@"roomModel");
+            id owner=DY778Read(room,@"owner") ?: DY778Read(DY778Read(room,@"roomModel"),@"owner");
+            NSMutableDictionary *person=[DY778DrawReminderOwner(owner) mutableCopy];
+            if (![person[@"name"] length]) person[@"name"]=self.roomTitle ?: @"";
+            if (![person[@"avatar"] length]) person[@"avatar"]=self.ownerAvatarURL ?: @"";
+            DY778RememberDraw(@"lucky",self.accountID,self.roomID,self.lotteryID,self.prizeTitle,person,self.deadline-CACurrentMediaTime());
+        }
+    }
     if ([stage isEqual:@"phrase-awaiting"]) record[@"phraseSubmitted"] = @YES;
     if ([stage isEqual:@"submitted"]) record[@"joinSubmitted"] = @YES;
     if ([stage isEqual:@"left"]) record[@"roomLeft"] = @YES;
@@ -979,41 +1436,37 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
 }
 - (void)announce:(NSString *)stage message:(NSString *)message {
     if (!DY778Bool(@"lucky.enabled") || !message.length) return;
-    [self recordStage:stage message:message];
     BOOL joined = [stage isEqual:@"joined"];
     BOOL skipped = [@[@"fans-unmet", @"eligibility-unknown", @"eligibility-restricted"] containsObject:stage];
+    if (joined) {
+        BOOL paidFanJoin=[self.history[[self key] ?: @""][@"fan"] boolValue];
+        message=paidFanJoin ? @"本场福袋已参与\n报名已确认 · 入团标价 1 钻，实际扣费请以官方记录为准" : @"本场福袋已参与\n报名已确认，请留在直播间等待开奖";
+    }
+    [self recordStage:stage message:message];
     if (!joined && (!skipped || ![DY778String(@"lucky.mode") isEqual:@"auto"])) return;
-    if (joined) message = @"本场福袋已参与";
     if (skipped && [self.history[[self key] ?: @""][@"skipNotice"] boolValue]) return;
     NSString *token = [NSString stringWithFormat:@"%lu/%@/%@", (unsigned long)self.session, [self key] ?: self.roomID ?: @"", skipped ? @"eligibility-skip" : stage];
     if ([self.toastKeys containsObject:token]) return;
     [self.toastKeys addObject:token];
     NSUInteger session = self.session; NSString *lotteryKey = [self key];
     DY778LuckyEligibilityNotice notice = self.eligibilityNotice;
-    NSTimeInterval now = CACurrentMediaTime();
-    NSTimeInterval delay = fmax(0, self.lastToastTime + 0.9 - now); self.lastToastTime = now + delay;
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        DY778LuckyCoordinator *c = weakSelf;
-        if (!c || c.session != session || ![lotteryKey isEqual:[c key]] || c.backgrounded ||
-            !DY778Bool(@"lucky.enabled") || ![c contextValid]) {
-            if (skipped && c.session == session) [c.toastKeys removeObject:token];
-            return;
-        }
-        if (skipped) {
-            if (![DY778String(@"lucky.mode") isEqual:@"auto"] || c.paused || c.eligibilityPending ||
-                c.phase != DY778LuckyAvailable || c.eligibilityNotice == DY778LuckyEligibilityNoticeNone) {
-                [c.toastKeys removeObject:token]; return;
-            }
-            if (notice != c.eligibilityNotice) {
-                [c.toastKeys removeObject:token]; [c announceEligibilitySkip]; return;
-            }
-            NSMutableDictionary *entry = [c.history[lotteryKey] mutableCopy] ?: [NSMutableDictionary new];
-            entry[@"skipNotice"] = @YES; entry[@"time"] = @(NSDate.date.timeIntervalSince1970);
-            c.history[lotteryKey] = entry; [c pruneHistory];
+    DY778EnqueueLiveToast(token,@"lucky",message,joined,self.host.viewIfLoaded.window,^BOOL {
+        DY778LuckyCoordinator *c=weakSelf;
+        BOOL valid=c && c.session==session && [lotteryKey isEqual:[c key]] && !c.backgrounded &&
+            DY778Bool(@"lucky.enabled") && [c contextValid];
+        if (skipped) valid=valid && [DY778String(@"lucky.mode") isEqual:@"auto"] && !c.paused &&
+            !c.eligibilityPending && c.phase==DY778LuckyAvailable && notice==c.eligibilityNotice && notice!=DY778LuckyEligibilityNoticeNone;
+        if (!valid && skipped && c.session==session) [c.toastKeys removeObject:token];
+        return valid;
+    },^{
+        DY778LuckyCoordinator *c=weakSelf;
+        if (skipped && c.session==session && [lotteryKey isEqual:[c key]]) {
+            NSMutableDictionary *entry=[c.history[lotteryKey] mutableCopy] ?: [NSMutableDictionary new];
+            entry[@"skipNotice"]=@YES; entry[@"time"]=@(NSDate.date.timeIntervalSince1970);
+            c.history[lotteryKey]=entry; [c pruneHistory];
             [DY778Preferences() setObject:c.history forKey:@"lucky.handled"];
         }
-        DY778ShowToast(@"lucky", message, NO, joined);
     });
 }
 - (void)announceEligibilitySkip {
@@ -1177,16 +1630,22 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     DY778RecordHook(@"福袋运行 / 本房口令发送路径已就绪",NO);
     return nil;
 }
-- (BOOL)ownsVisiblePanel {
-    BOOL ownPanel = self.panel.liveBound && self.panel.boundSession == self.session &&
-        self.panel.isViewLoaded && self.panel.view.window != nil;
+- (BOOL)officialPanelVisible {
     id panel = DY778Read(self.fragment, @"hybridLotteryPanel");
     UIView *panelView = DY778LuckyPanelView(panel);
-    BOOL officialPanel = !self.quietToken.length && (panelView.window != nil || DY778LuckyWebVisible(self.activeWebView) ||
+    return !self.quietToken.length && (panelView.window != nil || DY778LuckyWebVisible(self.activeWebView) ||
         DY778LiveCallBool(self.fragment, @"lotteryPannelViewShowing"));
-    return ownPanel || officialPanel;
+}
+- (BOOL)ownsVisiblePanel {
+    for (UIViewController *owner = self.host; owner; owner = owner.parentViewController)
+        if (DY778LiveAssistantPanelMatches(owner.presentedViewController,self.host)) return YES;
+    return [self officialPanelVisible];
 }
 - (BOOL)requestValid {
+    id lotteryStore=DY778Read(self.fragment,@"store");
+
+    if (DY778Bool(@"superLucky.enabled") && DY778LiveCanCall(lotteryStore,@"currentLotteryType","qQ","") &&
+        ((long long (*)(id,SEL))objc_msgSend)(lotteryStore,NSSelectorFromString(@"currentLotteryType"))==2) return NO;
     if (!self.host || !self.fragment || !self.roomID.length || self.backgrounded ||
         UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return NO;
     if ([objc_getAssociatedObject(self.fragment, &DY778LuckyComponentMountKey) doubleValue] <= 0 ||
@@ -1205,9 +1664,8 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     if (![self requestValid]) return NO;
     BOOL panel = [self ownsVisiblePanel];
     BOOL transition = self.presentationDeadline > CACurrentMediaTime();
-    BOOL covered = NO; for (UIViewController *controller = self.host; controller; controller = controller.parentViewController)
-        if (controller.presentedViewController) { covered = YES; break; }
-    BOOL foreignModal = covered && !panel && !transition;
+    BOOL foreignModal = DY778LiveAssistantPresentationBlocksAutomation(self.host);
+    if (foreignModal && ![self officialPanelVisible]) return NO;
     if ((self.roomInactive || foreignModal) && !panel && !transition) return NO;
     BOOL hostVisible = self.host.isViewLoaded && self.host.view.window != nil;
     if (!DY778LiveHostRoomID(self.host).length) hostVisible = hostVisible && DY778LiveVisibleView(self.fragment) != nil;
@@ -1237,10 +1695,11 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     NSString *account = DY778CurrentAccountID() ?: @"";
     BOOL accountChanged = self.accountID != nil && ![account isEqual:self.accountID];
     BOOL changed = ![roomID isEqual:self.roomID] || accountChanged || (self.host != host && !DY778LiveSameHierarchy(self.host, host));
+    if (![roomID isEqual:self.roomID] || accountChanged) self.discoveryDismissedInRoom = NO;
     if (changed) {
-        self.session++; [self.toastKeys removeAllObjects]; self.lastToastTime = 0;
+        self.session++; self.enteredAt=CACurrentMediaTime(); [self.toastKeys removeAllObjects];
         if (accountChanged) { [self.fragments removeAllObjects]; [self.comments removeAllObjects]; [self.seenFragments removeAllObjects]; [self.seenComments removeAllObjects]; [self.commentServices removeAllObjects]; }
-        [self cancelPending]; [self resetEligibility]; [self.timer invalidate]; self.timer = nil;
+        [self cancelPending]; [self resetEligibility]; [self resetDetails]; [self.timer invalidate]; self.timer = nil;
         [self.card removeFromSuperview]; self.card = nil;
         if (self.panel.liveBound && (self.panel.presentingViewController || self.panel.navigationController.presentingViewController))
             [self.panel dismissViewControllerAnimated:NO completion:nil];
@@ -1262,8 +1721,8 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
 - (void)leaveHost:(UIViewController *)host {
     if (self.host != host) return;
     if (self.lotteryID.length) [self recordStage:@"left" message:@"已离开直播间，待执行操作已停止。"];
-    self.session++; self.roomInactive = YES;
-    [self cancelPending]; [self resetEligibility]; [self.timer invalidate]; self.timer = nil;
+    self.session++; self.roomInactive = YES; self.discoveryDismissedInRoom = NO;
+    [self cancelPending]; [self resetEligibility]; [self resetDetails]; [self.timer invalidate]; self.timer = nil;
     [self.card removeFromSuperview]; self.card = nil;
     if (self.panel.liveBound) [self.panel dismissViewControllerAnimated:NO completion:nil];
     self.host = nil; self.fragment = nil; self.comment = nil; self.commentService = nil; self.roomID = nil; self.lotteryID = nil;
@@ -1297,7 +1756,7 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     if (!isComment && self.fragment == fragment) {
         self.session++;
         if (self.panel.liveBound) [self.panel dismissViewControllerAnimated:NO completion:nil];
-        [self cancelPending]; [self resetEligibility]; self.fragment = nil; self.lotteryID = nil; self.deadline = 0;
+        [self cancelPending]; [self resetEligibility]; [self resetDetails]; self.fragment = nil; self.lotteryID = nil; self.deadline = 0;
         self.phase = DY778LuckyIdle; self.status = @"等待福袋";
         self.detail = @"当前福袋组件已离开，待执行操作已取消。"; [self emit];
     }
@@ -1326,8 +1785,82 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     double remaining = DY778LuckyClockRemaining([sample[@"seconds"] doubleValue], [sample[@"at"] doubleValue], CACurrentMediaTime());
     if (remaining >= 0) self.deadline = CACurrentMediaTime() + remaining;
 }
+- (void)resetDetails {
+    self.detailGeneration++; self.detailPending = NO; self.conditionsPending = NO;
+    self.detailLottery = nil; self.detailStore = nil; self.detailFragment = nil;
+    self.detailSource = nil; self.detailSourceConditions = nil; self.detailKey = nil;
+    self.detailAttempts = 0; self.detailRequestedAt = 0;
+}
+- (id)conditionLottery {
+    id store = DY778Read(self.fragment,@"store"), lottery = DY778Read(store,@"currentLottery");
+    NSArray *snapshot = DY778LuckyConditionSnapshot(lottery);
+    NSString *key = [self key];
+    BOOL sameConditions = self.detailSourceConditions == snapshot || [self.detailSourceConditions isEqual:snapshot];
+    if (self.detailSession != self.session || ![self.detailKey isEqual:key] || self.detailFragment != self.fragment ||
+        self.detailStore != store || !sameConditions) {
+        [self resetDetails]; self.detailKey = key; self.detailSession = self.session;
+        self.detailFragment = self.fragment; self.detailStore = store; self.detailSource = lottery;
+        self.detailSourceConditions = snapshot;
+    }
+    self.detailSource = lottery;
+    return self.detailLottery ?: lottery;
+}
+- (void)refreshConditions {
+    if (!DY778Bool(@"lucky.enabled") || self.paused || ![self contextValid] || !self.accountID.length ||
+        DY778LiveIdentityAutomaticActionsPaused()) return;
+    [self readConditions:DY778Read(DY778Read(self.fragment,@"store"),@"currentLottery")];
+    if (!self.conditionsPending || !DY778LuckyShouldRefreshConditions((unsigned)self.detailAttempts,
+        self.detailPending,self.detailRequestedAt,CACurrentMediaTime())) return;
+    if (self.phase == DY778LuckyEnded || (self.deadline > 0 && self.deadline <= CACurrentMediaTime())) return;
+    id store = self.detailStore, api = DY778Read(store,@"lotteryApi");
+    NSString *selector = @"getLotteryInfoWithRoomID:queryFrom:retry:completion:";
+    self.detailAttempts++; self.detailRequestedAt = CACurrentMediaTime();
+    if (!DY778LiveCanCall(api,selector,"v","@qq@")) return;
+    self.detailPending = YES;
+    NSUInteger serial = ++self.detailGeneration, session = self.session;
+    NSString *key = self.detailKey, *room = self.roomID, *lotteryID = self.lotteryID, *owner = self.ownerID;
+    __weak id fragment = self.fragment; __weak typeof(self) weakSelf = self;
+    [self recordProbe:@"正在同步新福袋的完整参与条件"];
+    void (^complete)(id,id) = ^(id data,id error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            DY778LuckyCoordinator *c = weakSelf;
+            if (!c || serial != c.detailGeneration || session != c.session || !c.detailPending ||
+                ![key isEqual:[c key]] || fragment != c.fragment || store != DY778Read(c.fragment,@"store") ||
+                ![c requestValid] || !DY778Bool(@"lucky.enabled")) return;
+            [c conditionLottery];
+            if (serial != c.detailGeneration) return;
+            c.detailPending = NO;
+            id info = DY778Read(data,@"lotteryInfo");
+            NSString *responseID = DY778LotteryID(info), *responseRoom = DY778LiveRoomID(info), *anchor = DY778LiveID(DY778Read(info,@"anchorId"));
+            id sourceStatus = DY778Read(c.detailSource,@"status"), responseStatus = DY778Read(info,@"status");
+            BOOL matched = [responseID isEqual:lotteryID] && (!responseRoom.length || [responseRoom isEqual:room]) &&
+                (!anchor.length || !owner.length || [anchor isEqual:owner]) &&
+                (![sourceStatus isKindOfClass:NSNumber.class] || ![responseStatus isKindOfClass:NSNumber.class] || [sourceStatus isEqual:responseStatus]);
+            if (!error && [DY778Read(data,@"hasLotteryInfo") boolValue] && matched && !DY778LuckyConditionsIncomplete(info) &&
+                DY778LuckyDetailsCoverSummary(info,c.detailSourceConditions)) {
+                c.detailLottery = info;
+                [c recordProbe:@"本场完整参与条件已同步"];
+            } else [c recordProbe:@"本场参与条件尚未同步，等待有限重试"];
+            [c readConditions:DY778Read(store,@"currentLottery")];
+            [c emit]; [c considerAutoJoin];
+        });
+    };
+    @try { ((void (*)(id,SEL,id,unsigned long long,long long,id))objc_msgSend)(api,NSSelectorFromString(selector),room,1,0,complete); }
+    @catch (__unused NSException *exception) { self.detailPending = NO; }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,8*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+        DY778LuckyCoordinator *c = weakSelf;
+        if (!c || serial != c.detailGeneration || !c.detailPending) return;
+        c.detailPending = NO; c.detailGeneration++;
+        [c readConditions:DY778Read(DY778Read(c.fragment,@"store"),@"currentLottery")]; [c emit];
+    });
+}
 - (void)readConditions:(id)lottery {
+    lottery = [self conditionLottery];
+    id messageSource = DY778LiveObject(self.detailStore,@"isModelFromMessage");
+    self.conditionsPending = !self.detailLottery && (([messageSource respondsToSelector:@selector(boolValue)] && [messageSource boolValue]) ||
+        DY778LuckyConditionsIncomplete(lottery));
     self.phrase = nil; self.restriction = nil; self.needsManualConditions = NO; self.requiresFans = NO;
+    self.requiresFollow=NO; self.needsFollow=NO; self.needsFanJoin=NO; self.fanPriceInConditions=NO;
     id prize = DY778Read(lottery, @"prizeInfo");
     self.prizeTitle = DY778LiveString(DY778Read(prize, @"name"));
     if (!self.prizeTitle.length) self.prizeTitle = DY778LiveString(DY778Read(prize, @"prizeDescription"));
@@ -1356,16 +1889,50 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     NSMutableArray *lines = [NSMutableArray new];
     NSMutableDictionary *highlights = [NSMutableDictionary new];
     BOOL extraConditions = NO, fansUnmet = NO, unknownLevel = NO;
+    BOOL followUnmet=NO, commentRequired=NO, joinNotAllowed=NO;
+    BOOL companion=[conditions isKindOfClass:NSArray.class] && DY778LuckyFanCompanion(conditions);
+    BOOL commandDone=fresh && !self.eligibilityBlocked && [DY778Read(self.userCondition,@"hasCommand") isEqual:@YES];
     if (![conditions isKindOfClass:NSArray.class]) {
         [lines addObject:@"参与条件尚未同步"]; extraConditions = YES;
     } else for (id condition in conditions) {
-        NSInteger type = [DY778Read(condition, @"type") integerValue];
+        id rawType=DY778Read(condition,@"type");
+        if (![rawType isKindOfClass:NSNumber.class]) { extraConditions=YES; continue; }
+        NSInteger type=[rawType integerValue];
+        if ([rawType isEqual:@6] && (companion || DY778LuckyCommandCompanion(conditions))) continue;
+        BOOL fan8=type==8 && DY778LuckyFanRule8(condition);
+        if (type==6 || (type==8 && !fan8)) extraConditions=YES;
         NSString *content = DY778LiveString(DY778Read(condition, @"content"));
         NSString *description = DY778LiveString(DY778Read(condition, @"description_p"));
         NSString *remarks = DY778LiveString(DY778Read(condition, @"remarks"));
-        BOOL paid = [DY778Read(condition, @"needDiamondCount") longLongValue] > 0 ||
-            [DY778Read(condition, @"giftCount") longLongValue] > 0 || [DY778Read(condition, @"giftId") longLongValue] > 0;
-        long long level = MAX(0,[DY778Read(condition,@"minFansLevel") longLongValue]);
+        id price=DY778Read(condition,@"needDiamondCount"), count=DY778Read(condition,@"giftCount");
+        id gift=DY778Read(condition,@"giftId"), minimum=DY778Read(condition,@"minFansLevel");
+        for (id value in @[price ?: @0,count ?: @0,gift ?: @0,minimum ?: @0])
+            if (![value isKindOfClass:NSNumber.class] || [value doubleValue]<0) extraConditions=YES;
+        BOOL paid=(price && ![price isEqual:@0]) || (count && ![count isEqual:@0]) || (gift && ![gift isEqual:@0]);
+        BOOL singleGift=(!count || [count isEqual:@0] || [count isEqual:@1]) &&
+            (!gift || [gift isEqual:@0] || [gift isEqual:@99]);
+        BOOL oneDiamond=[price isEqual:@1] && singleGift;
+        BOOL unpriced=(!price || [price isEqual:@0]) && singleGift;
+        long long level=[minimum isKindOfClass:NSNumber.class] ? MAX(0,[minimum longLongValue]) : 0;
+        if (self.detailLottery) for (NSDictionary *summary in self.detailSourceConditions) {
+            if (![summary[@"type"] isEqual:rawType]) continue;
+            if (type==1 || type==2 || type==8) {
+                NSString *earlier=[NSString stringWithFormat:@"%@ %@ %@",DY778LiveString(summary[@"description_p"]),
+                                    DY778LiveString(summary[@"remarks"]),DY778LiveString(summary[@"content"])];
+                if (DY778LuckyContains(earlier,@[@"送礼",@"送出",@"赠送",@"分享",@"购买",@"订阅",@"续灯",@"升级"]) ||
+                    ((type==1 || type==8) && [earlier containsString:@"关注"]) || (type==2 && [earlier containsString:@"粉丝团"])) extraConditions=YES;
+                level=MAX(level,DY778LuckyCaptionLevel(earlier));
+                if (DY778LuckyConflictingPrice(earlier)) extraConditions=YES;
+            }
+            if (type==1 && [summary[@"giftId"] isKindOfClass:NSNumber.class] && [summary[@"giftId"] longLongValue]>0 &&
+                ![summary[@"giftId"] isEqual:gift]) oneDiamond=unpriced=NO;
+            for (NSString *key in @[@"giftCount",@"needDiamondCount",@"minFansLevel"]) {
+                id value=summary[key];
+                if ([value isKindOfClass:NSNumber.class] && [value doubleValue]>0 && ![value isEqual:@1]) oneDiamond=unpriced=NO;
+            }
+            for (NSString *key in @[@"giftId",@"giftCount",@"needDiamondCount"])
+                if ([summary[key] isKindOfClass:NSNumber.class] && [summary[key] longLongValue] > 0) paid = YES;
+        }
         NSString *caption = DY778LuckyConditionCaption(description.length ? description : remarks.length ? remarks : content);
         if (DY778LuckyConditionIsInstruction(caption.UTF8String)) for (NSString *candidate in @[remarks,content]) {
             NSString *clean = DY778LuckyConditionCaption(candidate);
@@ -1373,13 +1940,29 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
         }
         NSString *metadata = [NSString stringWithFormat:@"%@ %@ %@",description,remarks,type == 3 ? @"" : content];
         BOOL fans = level > 0 || (type != 3 && DY778LuckyContains(metadata,@[@"粉丝团",@"灯牌",@"粉丝牌",@"粉丝等级"]));
-        if (fans && !level) level = DY778LuckyCaptionLevel(metadata);
+        if (fans) level=MAX(level,DY778LuckyCaptionLevel(metadata));
+        NSString *task=DY778LuckyButtonText(caption);
+        BOOL follow=type==2 && !paid && !fans && [@[@"关注主播",@"需关注主播",@"关注",@"关注主播后参与",@"关注主播并评论",@"关注主播和评论"] containsObject:task];
+        BOOL explicitJoin=(type==1 && (DY778LuckyNewMemberTask(description) || DY778LuckyNewMemberTask(remarks) ||
+                                       DY778LuckyNewMemberTask(content)));
+        BOOL lightTask=type==1 && [@[@"点亮粉丝团",@"粉丝团点亮",@"点亮粉丝灯牌",@"点亮粉丝团灯牌",@"点亮粉丝灯牌后参与"] containsObject:task];
+        if ((follow || explicitJoin) && [metadata containsString:@"评论"]) commentRequired=YES;
         BOOL extraAction = type != 3 && DY778LuckyContains(metadata,@[@"关注",@"送礼",@"赠送",@"送出",@"支付",@"购买",@"订阅",@"分享直播",@"心愿",@"激活任务"]);
         DY778LuckyConditionKind kind = DY778LuckyClassifyCondition((int)type,content.length > 0 && content.length <= 500,
             caption.length > 0,paid,fans,extraAction,DY778LuckyConditionIsInstruction(caption.UTF8String));
         if (kind == DY778LuckyConditionIgnore) continue;
         NSString *line = caption; NSInteger highlight = 0;
-        if (kind == DY778LuckyConditionFans) {
+        if (follow) {
+            self.requiresFollow=YES;
+            id followed=DY778Read(self.userCondition,@"hasFollow");
+            BOOL known=fresh && [followed isKindOfClass:NSNumber.class] && !self.eligibilityBlocked;
+            BOOL satisfied=known && [followed boolValue];
+            self.needsFollow=known && !satisfied && DY778Bool(@"lucky.allowFollow");
+            followUnmet |= !satisfied && !self.needsFollow;
+            extraConditions |= DY778LuckyContains(metadata,@[@"送礼",@"赠送",@"消费",@"开通",@"钻",@"分享",@"订阅",@"购买",@"付费",@"任务"]);
+            line=satisfied ? @"关注主播 · 已满足" : self.needsFollow ? @"参与时关注主播" : known ? @"需要关注主播 · 未授权" : @"关注状态 · 待核对";
+            highlight=satisfied ? 2 : 1;
+        } else if (kind == DY778LuckyConditionFans) {
             self.requiresFans = YES;
             BOOL known = self.fanEligibilityKnown && fresh && !self.eligibilityBlocked;
             BOOL eligible = DY778LuckyFanEligible(known,[DY778Read(self.userCondition,@"isFansclubMember") boolValue],
@@ -1388,8 +1971,28 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
             if (!caption.length || DY778LuckyConditionIsInstruction(caption.UTF8String))
                 line = level > 0 ? [NSString stringWithFormat:@"有效粉丝灯牌达到 %lld 级",level] : @"已点亮本主播粉丝灯牌";
             line = [line stringByAppendingString:eligible ? @" · 已满足" : known ? @" · 未满足" : @" · 待核对"];
-            highlight = eligible ? 2 : 1; fansUnmet |= !eligible;
-            extraConditions |= paid || extraAction;
+            BOOL newMember=known && ![DY778Read(self.userCondition,@"isFansclubMember") boolValue] &&
+                ![DY778Read(self.userCondition,@"fansclubStatusActive") boolValue];
+            BOOL wrongCost=DY778LuckyConflictingPrice(metadata);
+
+            BOOL joinCandidate=explicitJoin && level<=1 && !DY778LuckyCaptionLevel(metadata) &&
+                !DY778LuckyContains(metadata,@[@"等级",@"级别",@"灯牌",@"点亮"]) && (oneDiamond || unpriced);
+
+            BOOL supported=joinCandidate || ((lightTask || fan8) && !level && oneDiamond);
+            BOOL canCheck=newMember && !eligible && !unknownLevel && supported && !wrongCost &&
+                !DY778LuckyContains(metadata,@[@"升级",@"续灯",@"续费",@"充值",@"抖币",@"开通",@"分享",@"付费",@"免费"]);
+            BOOL purchase=canCheck && DY778Bool(@"lucky.allowFanJoin");
+            joinNotAllowed |= canCheck && !purchase;
+            if (purchase) {
+                if (self.needsFanJoin) extraConditions=YES;
+                self.needsFanJoin=YES;
+                self.fanPriceInConditions=fan8 && companion && !self.conditionsPending;
+                line=self.fanPriceInConditions ? @"加入主播粉丝团 · 本场标价 1 钻" : @"加入主播粉丝团 · 仅在官方页面确认 1 钻后执行";
+            }
+            highlight = purchase ? 3 : eligible ? 2 : 1; fansUnmet |= !eligible && !purchase;
+            NSString *other=[DY778LuckyButtonText(metadata) stringByReplacingOccurrencesOfString:@"需支付1钻" withString:@""];
+            BOOL independent = DY778LuckyContains(other,@[@"关注",@"送礼",@"送出",@"赠送",@"购买",@"支付",@"消费",@"订阅",@"分享",@"心愿",@"激活任务"]);
+            extraConditions |= independent || (type!=1 && !fan8 && !level) || (paid && !oneDiamond && !joinCandidate && !level) || wrongCost;
         } else if (kind == DY778LuckyConditionPhrase) {
             if (self.phrase.length && ![self.phrase isEqual:content]) extraConditions = YES;
             self.phrase = content; line = [NSString stringWithFormat:@"评论：%@",content];
@@ -1400,11 +2003,20 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
         if (line.length && ![lines containsObject:line]) [lines addObject:line];
         if (highlight && line.length) highlights[line] = @(highlight);
     }
-    self.needsManualConditions = extraConditions || fansUnmet || (self.requiresFans && self.eligibilityBlocked);
-    self.eligibilityNotice = DY778LuckyFanNotice(self.requiresFans, self.eligibilityPending, fresh,
+    if (commentRequired && !self.phrase.length) extraConditions=YES;
+    if (commandDone && self.phrase.length) self.phrase=nil;
+    if (extraConditions) self.needsFanJoin=self.fanPriceInConditions=NO;
+    self.needsManualConditions = self.conditionsPending || extraConditions || fansUnmet || followUnmet ||
+        ((self.requiresFans || self.requiresFollow) && self.eligibilityBlocked);
+    self.eligibilityNotice = DY778LuckyFanNotice(self.requiresFans, self.eligibilityPending || self.conditionsPending || joinNotAllowed, fresh,
         self.fanEligibilityKnown, self.eligibilityBlocked, fansUnmet, unknownLevel);
-    if (extraConditions) self.restriction = @"本场含有评论以外的待处理条件，助手会跳过，不会送礼或付费。";
-    else if (self.eligibilityBlocked && self.requiresFans) self.restriction = @"平台暂未允许当前账号参与，助手会跳过本场。";
+    if (self.conditionsPending) {
+        self.restriction = self.detailAttempts < 3 || self.detailPending ? @"正在同步本场福袋的完整条件，确认后会继续处理。" : @"本场参与条件暂未同步，可打开官方福袋查看。";
+        [lines removeAllObjects]; [lines addObject:self.restriction];
+    } else if (extraConditions) self.restriction = @"本场有未核实或未支持的参与条件，已跳过。";
+    else if (self.eligibilityBlocked && (self.requiresFans || self.requiresFollow)) self.restriction = @"平台暂未允许当前账号参与，助手会跳过本场。";
+    else if (followUnmet) self.restriction=self.eligibilityPending ? @"正在核对关注状态" : @"未核实已关注或未允许关注主播，已跳过。";
+    else if (joinNotAllowed) self.restriction=@"本场需要加入主播粉丝团，未开启 1 钻入团，已跳过。";
     else if (fansUnmet) self.restriction = self.eligibilityPending ? @"正在核对本主播的灯牌与等级，确认达标后继续。" :
         self.fanEligibilityKnown && fresh ? @"本主播的灯牌或等级尚未满足，助手不会代为点亮或升级。" : @"尚未确认本主播的灯牌资格，确认前不发送评论或报名。";
     self.conditionLines = lines; self.conditionHighlights = highlights;
@@ -1415,7 +2027,7 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     self.eligibilityNotice = DY778LuckyEligibilityNoticeNone;
 }
 - (void)refreshFanEligibility {
-    if (!self.requiresFans || self.eligibilityPending || !DY778Bool(@"lucky.enabled") || self.paused || ![self contextValid] || !self.accountID.length) return;
+    if ((!self.requiresFans && !self.requiresFollow) || self.eligibilityPending || !DY778Bool(@"lucky.enabled") || self.paused || ![self contextValid] || !self.accountID.length) return;
     if (DY778LuckyEligibilityFresh(YES,self.eligibilityCheckedAt,CACurrentMediaTime())) return;
     self.eligibilityCheckedAt = CACurrentMediaTime(); self.fanEligibilityKnown = NO; self.userCondition = nil;
     id api = DY778LiveObject(DY778LiveObject(self.fragment,@"store"),@"lotteryApi");
@@ -1439,7 +2051,15 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
             c.eligibilityBlocked = !error && matched && [DY778Read(data,@"hitBlackList") boolValue];
             c.fanEligibilityKnown = !error && matched && [DY778Read(data,@"hasUserCondition") boolValue] &&
                 [member isKindOfClass:NSNumber.class] && [active isKindOfClass:NSNumber.class] && [level isKindOfClass:NSNumber.class];
-            c.userCondition = c.fanEligibilityKnown ? @{@"isFansclubMember":member,@"fansclubStatusActive":active,@"fansLevel":level} : nil;
+            id followed=DY778Read(condition,@"hasFollow");
+            BOOL followKnown=!error && matched && [DY778Read(data,@"hasUserCondition") boolValue] && [followed isKindOfClass:NSNumber.class];
+            id command=DY778Read(condition,@"hasCommand");
+            BOOL commandDone=!error && matched && [responseID isEqual:lotteryID] && [DY778Read(data,@"hasUserCondition") boolValue] &&
+                [command isKindOfClass:NSNumber.class] && [command isEqual:@YES];
+            c.userCondition = @{@"hasCommand":@(commandDone),@"isFansclubMember":c.fanEligibilityKnown ? member : @NO,
+                                @"fansclubStatusActive":c.fanEligibilityKnown ? active : @NO,
+                                @"fansLevel":c.fanEligibilityKnown ? level : @0,
+                                @"hasFollow":followKnown ? followed : NSNull.null};
             [c readConditions:DY778Read(DY778Read(c.fragment,@"store"),@"currentLottery")];
             [c emit]; [c considerAutoJoin];
         });
@@ -1459,7 +2079,7 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     if (!self.accountID.length) {
         self.needsManualConditions = YES; self.restriction = @"登录抖音后再参与本场福袋。"; return NO;
     }
-    [self refreshFanEligibility];
+    [self refreshConditions]; [self refreshFanEligibility];
     return !self.needsManualConditions && !self.eligibilityPending;
 }
 - (void)lotteryChanged:(id)fragment {
@@ -1472,12 +2092,14 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     NSString *lotteryRoom = DY778LiveRoomID(lottery);
     if (!identifier.length || (lotteryRoom.length && ![self.roomID isEqual:lotteryRoom])) return;
     if ([self.lotteryID isEqual:identifier]) { [self readConditions:lottery]; [self participationChanged:fragment]; [self emit]; [self considerAutoJoin]; [self showDiscoveryPrompt]; return; }
-    [self cancelPending]; self.lotteryID = identifier;
+    [self cancelPending]; [self resetEligibility]; [self resetDetails]; self.lotteryID = identifier;
+    self.officialContinuation=NO; self.commentReceiptPending=NO; self.joinActionSent=NO;
+    self.attemptedKey=nil; self.attemptedSession=0;
     self.phase = DY778LuckyAvailable;
     NSTimeInterval remain = [self remainingForLottery:lottery]; self.deadline = remain > 0 ? CACurrentMediaTime() + remain : 0;
     [self readConditions:lottery];
     self.status = self.paused ? @"本场已暂停" : @"发现福袋";
-    self.detail = @"一键参与会提交本场口令并完成免费报名，结果以抖音确认为准。";
+    self.detail = @"一键参与会提交本场口令并完成报名，结果以抖音确认为准。";
     [self participationChanged:fragment];
     if ([self attempted] && self.phase != DY778LuckyJoined) {
         self.phase = DY778LuckyManual; self.status = @"本场已处理";
@@ -1488,17 +2110,32 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     [self announce:@"found" message:[NSString stringWithFormat:@"发现福袋 · %@", self.prizeTitle]];
     [self considerAutoJoin]; [self showDiscoveryPrompt];
 }
+- (BOOL)automaticWindowOpen {
+    double now=CACurrentMediaTime();
+    return DY778TaskWait(DY778TimingFor(@"lucky"),self.deadline>now ? self.deadline-now : -1,
+                         self.enteredAt>0 ? now-self.enteredAt : -1)==0;
+}
 - (void)considerAutoJoin {
+    if (DY778LiveIdentityAutomaticActionsPaused()) {
+        [self cancelPending];
+        return;
+    }
     if (!DY778Bool(@"lucky.enabled")) return;
-    [self refreshFanEligibility];
+    [self refreshConditions]; [self refreshFanEligibility];
     if ([DY778String(@"lucky.mode") isEqual:@"auto"] && self.phase == DY778LuckyAvailable &&
-        ![self attempted] && ![self ownsVisiblePanel] && self.host.presentedViewController == nil)
+        ![self attempted] && ![self officialPanelVisible] && !DY778LiveAssistantPresentationBlocksAutomation(self.host)) {
+        if (![self automaticWindowOpen]) {
+            self.status=@"等待参与时机";
+            self.detail=@"达到设置的时间后，助手将核对资格并参与本场福袋。";
+            return;
+        }
         [self scheduleJoin];
+    }
 }
 - (void)showDiscoveryPrompt {
     if (!DY778Bool(@"lucky.enabled")) return;
     NSString *key = [self key];
-    if (!DY778Bool(@"lucky.prompt") || [DY778String(@"lucky.mode") isEqual:@"auto"] || self.paused ||
+    if (!DY778Bool(@"lucky.prompt") || self.discoveryDismissedInRoom || [DY778String(@"lucky.mode") isEqual:@"auto"] || self.paused ||
         self.phase != DY778LuckyAvailable || ![self contextValid] || !key.length ||
         [self.announcedKey isEqual:key] || [self.history[key][@"muted"] boolValue] || [self attempted]) return;
     if ([self ownsVisiblePanel] || self.host.presentedViewController) return;
@@ -1509,17 +2146,22 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
 }
 - (void)lotteryEnded:(id)fragment {
     if (fragment != self.fragment) return;
+    NSString *current=DY778LotteryID(DY778Read(DY778Read(fragment,@"store"),@"currentLottery"));
+    if (current.length && ![current isEqual:self.lotteryID]) return;
     [self cancelPending]; self.phase = DY778LuckyEnded; self.status = @"本场已结束";
     self.detail = @"开奖已结束，结果请查看官方福袋页面。下一场开始后会继续留意。"; self.deadline = 0;
     [self announce:@"ended" message:@"本场福袋已结束 · 请查看官方开奖结果"]; [self emit];
 }
 - (void)participationChanged:(id)fragment {
     if (!DY778Bool(@"lucky.enabled") || fragment != self.fragment || !self.lotteryID.length || self.phase == DY778LuckyEnded) return;
+    NSString *current=DY778LotteryID(DY778Read(DY778Read(fragment,@"store"),@"currentLottery"));
+    if (![current isEqual:self.lotteryID]) return;
     if (DY778LiveCallBool(fragment, @"userHasParticipatedCurrentVote")) {
         BOOL wasJoined = self.phase == DY778LuckyJoined;
         id owned = self.openedPanelByAssistant && !self.quietToken.length ? self.openedPanel : nil;
         [self cancelPending]; self.phase = DY778LuckyJoined; self.status = @"已参与福袋";
-        self.detail = @"抖音已确认本场参与状态。安心等待开奖，结果会在官方页面显示。";
+        BOOL paidFanJoin=[self.history[[self key] ?: @""][@"fan"] boolValue];
+        self.detail = paidFanJoin ? @"抖音已确认本场参与状态。入团操作标价 1 钻；实际扣费以官方记录为准。" : @"抖音已确认本场参与状态。安心等待开奖，结果会在官方页面显示。";
         if (!wasJoined) {
             [self remember:@"joined" phrase:NO];
             [self announce:@"joined" message:@"报名已确认 · 等待平台开奖"];
@@ -1546,6 +2188,7 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
 - (BOOL)quietRequestValid {
     return self.quietToken.length && [self.quietToken isEqual:self.activeWebToken] &&
         DY778Bool(@"lucky.enabled") && [DY778String(@"lucky.mode") isEqual:@"auto"] && !self.paused &&
+        !DY778LiveIdentityAutomaticActionsPaused() &&
         [self requestValid] && (self.phase == DY778LuckyOpening || self.phase == DY778LuckySubmitted);
 }
 - (BOOL)attachQuietController:(UIViewController *)controller router:(id)router schema:(id)schema context:(id)context completion:(id)completion {
@@ -1588,11 +2231,16 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     UIViewController *parent = self.quietParent;
     UIView *container = self.quietContainer; id fragment = self.quietFragment, panel = self.quietPanel;
     BOOL ownsRequest = self.quietToken.length && [self.quietToken isEqual:objc_getAssociatedObject(fragment,&DY778LuckyQuietRequestKey)];
+    id currentPanel=DY778Read(fragment,@"hybridLotteryPanel");
+    UIView *currentView=DY778LuckyPanelView(currentPanel);
+    BOOL ownsPanel=currentPanel==panel || currentPanel==controller ||
+        (container && currentView && [currentView isDescendantOfView:container]);
     self.quietPanel = nil;
     self.quietController = nil; self.quietParent = nil; self.quietContainer = nil; self.quietFragment = nil;
     self.quietCreating = NO; self.quietToken = nil;
-    if (ownsRequest && (!DY778Read(fragment,@"hybridLotteryPanel") || DY778Read(fragment,@"hybridLotteryPanel") == panel)) {
+    if (ownsRequest && (!currentPanel || ownsPanel)) {
         DY778Write(fragment,@"hybridLotteryPanel",nil); DY778Write(fragment,@"lotteryPannelViewShowing",@NO);
+        DY778LiveCallVoid(DY778Read(fragment,@"store"),@"endLotteryPageRealTimeRefresh");
     }
     if (parent && controller.parentViewController == parent) {
         [controller beginAppearanceTransition:NO animated:NO];
@@ -1609,6 +2257,25 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     [container removeFromSuperview];
 }
 - (void)userOpenedLottery:(id)fragment {
+    BOOL resume=fragment==self.fragment && DY778Bool(@"lucky.enabled") &&
+        [DY778String(@"lucky.mode") isEqual:@"auto"] && !self.paused && [self requestValid] && [self attempted] &&
+        (self.phase==DY778LuckyScheduled || self.phase==DY778LuckyOpening || self.phase==DY778LuckySubmitted);
+    if (resume) {
+        BOOL restart=self.quietToken.length>0;
+        if (restart) { [self cancelPending]; self.phase=DY778LuckyScheduled; }
+        self.officialContinuation=YES; self.openedPanelByAssistant=NO;
+        self.status=@"继续本场报名";
+        self.detail=@"已打开本场官方页面，助手会继续核对口令和报名，不会重复发送。";
+        objc_setAssociatedObject(fragment,&DY778LuckyQuietRequestKey,nil,OBJC_ASSOCIATION_COPY_NONATOMIC);
+        [self recordProbe:@"官方页面继续本场已授权报名"]; [self emit];
+        if (restart) {
+            NSUInteger generation=self.generation; __weak typeof(self) weakSelf=self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                if (weakSelf.generation==generation && weakSelf.officialContinuation) [weakSelf performJoinForGeneration:generation];
+            });
+        }
+        return;
+    }
     if (fragment == self.fragment && (self.quietToken.length || self.phase == DY778LuckyScheduled)) {
         [self cancelPending]; self.phase = DY778LuckyManual; self.status = @"已打开官方福袋";
         self.detail = @"本场已交给官方页面处理，助手不再重复提交。"; [self emit];
@@ -1639,12 +2306,16 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     [self queuePoll:self.generation];
 }
 - (void)cancelPending {
+    self.commentReceiptPending=NO; self.officialContinuation=NO;
+
+    self.ownedCommentOwner=nil; self.ownedCommentPanel=nil; self.ownedCommentContext=nil;
     self.openedPanel = nil; self.openedPanelByAssistant = NO;
     self.generation++; self.pollGeneration = NSNotFound; self.presentationDeadline = 0; self.scheduledAt = 0; self.openedAt = 0; self.evaluating = NO; self.openingAuthorized = NO; self.pendingManual = NO;
     NSMutableArray<WKWebView *> *webs = [NSMutableArray array];
     if (self.activeWebView) [webs addObject:self.activeWebView];
     if (self.evaluatingWebView && ![webs containsObject:self.evaluatingWebView]) [webs addObject:self.evaluatingWebView];
     NSString *token = self.activeWebToken; self.evaluatingWebView = nil;
+    self.fanAttemptToken=nil; self.fanAttemptPanel=nil;
     self.activeWebView = nil; self.activeWebToken = nil; [self.webCandidates removeAllObjects]; self.requestScene = nil;
     if (webs.count && token.length) {
         NSData *data = [NSJSONSerialization dataWithJSONObject:@[token] options:0 error:nil];
@@ -1661,7 +2332,7 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     self.timer.tolerance = 0.15; [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSRunLoopCommonModes];
 }
 - (void)background {
-    self.backgrounded = YES; [self cancelPending]; [self resetEligibility]; [self.timer invalidate]; self.timer = nil;
+    self.backgrounded = YES; [self cancelPending]; [self resetEligibility]; [self resetDetails]; [self.timer invalidate]; self.timer = nil;
     if (self.phase == DY778LuckyOpening || self.phase == DY778LuckyScheduled || self.phase == DY778LuckySubmitted) {
         self.phase = DY778LuckyManual; self.status = @"操作已暂停";
         self.detail = @"应用进入后台，待执行操作已取消。返回后可打开官方页面核对。";
@@ -1674,14 +2345,17 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     if (self.host) [self enterHost:self.host]; else [self discoverVisibleRoom];
 }
 - (void)preferencesChanged {
-    if (!DY778Bool(@"lucky.enabled")) [self closeOwnedOfficialPanel];
+    BOOL stealth = DY778LiveIdentityAutomaticActionsPaused();
+    if (!DY778Bool(@"lucky.enabled") || stealth) [self closeOwnedOfficialPanel];
     [self cancelPending]; [self resetEligibility];
-    if (!DY778Bool(@"lucky.enabled")) {
+    if (!DY778Bool(@"lucky.enabled") || stealth) {
         self.session++; self.announcedKey = nil;
         DY778DismissToast(@"lucky");
         [self.panel dismissViewControllerAnimated:NO completion:nil]; self.panel = nil;
         [self.timer invalidate]; self.timer = nil; [self.card removeFromSuperview]; self.card = nil;
-        self.phase = DY778LuckyIdle; self.status = @"福袋助手未开启"; self.detail = @"可在 DY778 设置中开启福袋助手。";
+        self.phase = DY778LuckyIdle;
+        self.status = stealth ? @"自动参与已暂停" : @"福袋助手未开启";
+        self.detail = stealth ? @"游客身份或身份切换期间不会自动参与福袋。" : @"可在 DY778 设置中开启福袋助手。";
     } else {
         id lottery = DY778Read(DY778Read(self.fragment, @"store"), @"currentLottery");
         [self readConditions:lottery];
@@ -1693,6 +2367,9 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
         [self ensureTimer]; [self discoverVisibleRoom];
     }
     [self emit];
+}
+- (void)overlaysChanged:(NSNotification *)notification {
+    if (notification.object==self.host.viewIfLoaded) [self emit];
 }
 - (void)togglePause {
     self.paused = !self.paused; [self cancelPending];
@@ -1737,34 +2414,53 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     [self emit]; [self showDiscoveryPrompt];
 }
 - (void)emit {
-    BOOL show = DY778Bool(@"lucky.enabled") && DY778Bool(@"lucky.showStatus") && !self.backgrounded &&
+    BOOL guest=DY778LiveIdentityGuestForRoom(self.roomID);
+    BOOL modal=NO;
+    for (UIViewController *owner=self.host; owner; owner=owner.parentViewController)
+        if (owner.presentedViewController && !owner.presentedViewController.isBeingDismissed) { modal=YES; break; }
+    BOOL hidden=DY778LiveOverlaysHidden(self.host);
+    BOOL show = DY778OverlayLuckyEligible(DY778Bool(@"lucky.enabled"),DY778Bool(@"lucky.showStatus"),DY778LiveIdentityBlocksAutomationForRoom(self.roomID),guest) && !self.backgrounded &&
         self.host.isViewLoaded && self.host.view.window && [self contextValid] && ![self ownsVisiblePanel] &&
         self.lotteryID.length;
-    if (show) {
+    if (!DY778OverlayHidden(hidden,show,modal)) {
         if (!self.card) { self.card = [[DY778LuckyCard alloc] initWithFrame:CGRectZero]; self.card.coordinator = self; }
         if (self.card.superview != self.host.view) [self.host.view addSubview:self.card];
         UIView *container = self.host.view; CGRect safe = UIEdgeInsetsInsetRect(container.bounds, container.safeAreaInsets);
-        CGFloat width = DY778Bool(@"lucky.compact") ? 48 : 106, height = DY778Bool(@"lucky.compact") ? 46 : 40;
-        double savedX = [DY778Preferences() doubleForKey:@"lucky.cardX"], savedY = [DY778Preferences() doubleForKey:@"lucky.cardY"];
-        CGFloat x = savedX > 0 ? savedX * container.bounds.size.width : CGRectGetMaxX(safe) - width - 12;
-        CGFloat y = savedY > 0 ? savedY * container.bounds.size.height : CGRectGetMinY(safe) + safe.size.height * 0.38;
+        BOOL compact=DY778Bool(@"lucky.compact");
+        CGFloat growth=MAX(1,DY778LiveEntryIconScale(@"lucky.entry"))-1;
+        CGFloat extra=ceil((compact ? 40 : 34)*growth);
+        CGFloat width=(compact ? 48 : 106)+extra, height=(compact ? 46 : 40)+extra;
+        id savedXValue=[DY778Preferences() objectForKey:@"lucky.cardX"], savedYValue=[DY778Preferences() objectForKey:@"lucky.cardY"];
+        BOOL hasSaved=[savedXValue isKindOfClass:NSNumber.class] && [savedYValue isKindOfClass:NSNumber.class] &&
+            isfinite([savedXValue doubleValue]) && isfinite([savedYValue doubleValue]);
+        double savedX=hasSaved ? [savedXValue doubleValue] : 0, savedY=hasSaved ? [savedYValue doubleValue] : 0;
+        CGRect defaultFrame=DY778LiveOverlayDefaultFrame(DY778LiveOverlayRoleLuckyBag,container,CGSizeMake(width,height));
+        CGFloat x=hasSaved ? savedX * container.bounds.size.width : defaultFrame.origin.x;
+        CGFloat y=hasSaved ? savedY * container.bounds.size.height : defaultFrame.origin.y;
         x = fmax(CGRectGetMinX(safe) + 10, fmin(x, CGRectGetMaxX(safe) - width - 10));
         y = fmax(CGRectGetMinY(safe) + 10, fmin(y, CGRectGetMaxY(safe) - height - 10));
-        if (!self.card.gestureRecognizers.firstObject || self.card.gestureRecognizers.firstObject.state != UIGestureRecognizerStateChanged)
-            self.card.frame = CGRectMake(x, y, width, height);
-        self.card.hidden = NO; [self.card refresh];
-    } else self.card.hidden = YES;
+        if ((hasSaved || !CGRectIsEmpty(defaultFrame)) && (!self.card.gestureRecognizers.firstObject ||
+            (self.card.gestureRecognizers.firstObject.state != UIGestureRecognizerStateChanged && self.card.gestureRecognizers.firstObject.state != UIGestureRecognizerStateBegan)))
+            DY778LiveEntryPlace(self.card,DY778LiveOverlayAvoidOverlap(self.card,DY778LiveEntrySnap(CGRectMake(x,y,width,height),CGRectInset(safe,10,10))),NO);
+        self.card.hidden = !DY778Bool(@"liveEntries.collect") && (CGRectIsEmpty(self.card.frame) || safe.size.width<width+20 || safe.size.height<height+20 || (!hasSaved && CGRectIsEmpty(defaultFrame)));
+        [self.card refresh];
+    } else if (guest) {
+        [self.card removeFromSuperview]; self.card=nil;
+    } else if (self.card) self.card.hidden = YES;
     [NSNotificationCenter.defaultCenter postNotificationName:DY778LuckyStateChanged object:self];
 }
 - (void)presentFrom:(UIViewController *)source { [self presentFrom:source prompt:NO]; }
 - (void)presentFrom:(UIViewController *)source prompt:(BOOL)prompt {
     if (!DY778Bool(@"lucky.enabled") || self.backgrounded) return;
+    if (prompt && (!DY778Bool(@"lucky.prompt") || self.discoveryDismissedInRoom)) return;
     [self discoverVisibleRoom];
+    if (prompt && (!DY778Bool(@"lucky.prompt") || self.discoveryDismissedInRoom)) return;
     if (self.panel.presentingViewController || self.panel.navigationController.presentingViewController) return;
     UIViewController *presenter = source ?: DY778TopController();
     if (!presenter || presenter.presentedViewController) return;
     DY778LuckyPanelController *panel = [DY778LuckyPanelController new]; panel.coordinator = self; panel.discoveryPrompt = prompt;
     panel.liveBound = source == self.host && self.host != nil;
+    if (panel.liveBound) DY778LiveAssistantPanelRegister(panel,self.host);
     panel.boundSession = self.session; self.panel = panel;
     self.card.hidden = YES;
     if (panel.liveBound) self.presentationDeadline = CACurrentMediaTime() + 2;
@@ -1772,6 +2468,10 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     panel.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
     [presenter presentViewController:panel animated:!UIAccessibilityIsReduceMotionEnabled() completion:nil];}
 - (void)joinRequested {
+    if (DY778LiveToolsGuardAuthenticatedAction(@"福袋")) {
+        [self cancelPending];
+        return;
+    }
     if (!DY778Bool(@"lucky.enabled") || self.paused || ![self contextValid] || !self.lotteryID.length) {
         DY778LuckyToast(@"当前福袋已变化，请回到直播间查看。"); return;
     }
@@ -1786,10 +2486,14 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
         self.explicitPhraseKey.length && [self.explicitPhraseKey isEqual:[self key]]);
 }
 - (void)scheduleJoin {
+    if (DY778LiveIdentityAutomaticActionsPaused()) {
+        [self cancelPending];
+        return;
+    }
     if (self.paused || !DY778Bool(@"lucky.enabled") || ![self contextValid] ||
         self.phase == DY778LuckyJoined || self.phase == DY778LuckyScheduled || self.phase == DY778LuckyOpening || self.phase == DY778LuckySubmitted) return;
     if (![self eligibilityAllowsJoin]) {
-        NSString *status = self.eligibilityPending ? @"正在核对参与条件" : @"本场已跳过";
+        NSString *status = self.eligibilityPending || self.conditionsPending ? @"正在核对参与条件" : @"本场已跳过";
         BOOL changed = ![self.status isEqual:status]; self.status = status; self.detail = self.restriction;
         if (changed) [self announce:self.eligibilityPending ? @"eligibility-pending" : @"ineligible" message:self.restriction];
         [self announceEligibilitySkip];
@@ -1807,7 +2511,7 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     delay = fmax(0.3, fmin(5, delay));
     self.commentRetries = 0; self.confirmationRefreshes = 0; self.confirmationRefreshedAt = 0;
     self.phase = DY778LuckyScheduled; self.status = @"准备参与"; self.scheduledAt = CACurrentMediaTime() + delay;
-    self.detail = self.phrase.length && [self phraseAuthorized] ? [NSString stringWithFormat:@"稍后发送一次评论：%@\n随后提交本场报名。", self.phrase] : @"即将提交本场免费报名。";
+    self.detail = self.phrase.length && [self phraseAuthorized] ? [NSString stringWithFormat:@"稍后发送一次评论：%@\n随后提交本场报名。", self.phrase] : @"即将提交本场报名。";
     [self announce:@"scheduled" message:@"已确认本场 · 正在准备参与"];
     NSUInteger generation = self.generation; [self emit];
     __weak typeof(self) weakSelf = self;
@@ -1817,7 +2521,36 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
         [c performJoinForGeneration:generation];
     });
 }
+
+- (id)commentPanelOwner {
+    id sender = [self resolveCommentSender];
+    return DY778LiveObject(sender,@"injector") ?: sender;
+}
+- (void)captureCommentPanelFrom:(id)owner previous:(id)previous {
+    if (!owner || ![self requestValid] || ![self phraseAuthorized] || !self.phrase.length) return;
+    UIView *panel = DY778LiveObject(owner,@"commentV3PanelView");
+    id context = DY778LiveObject(panel,@"commentContext");
+    if (![panel isKindOfClass:UIView.class] || panel==previous || !panel.window || panel.window!=self.host.view.window ||
+        context!=DY778LiveObject(owner,@"commentContext") || ![DY778Read(context,@"plainText") isEqual:self.phrase]) return;
+    self.ownedCommentOwner=owner; self.ownedCommentPanel=panel; self.ownedCommentContext=context;
+    self.ownedCommentGeneration=self.generation; self.ownedCommentSession=self.session;
+}
+- (void)closeConfirmedCommentPanel {
+    UIView *panel=self.ownedCommentPanel; id owner=self.ownedCommentOwner, context=self.ownedCommentContext;
+    if (!panel || !context || self.ownedCommentGeneration!=self.generation || self.ownedCommentSession!=self.session ||
+        ![self requestValid] || ![self phraseAuthorized] || self.commentReceiptPending ||
+        ![self.history[[self key] ?: @""][@"phraseConfirmed"] boolValue]) return;
+    BOOL same=panel==DY778Read(owner,@"commentV3PanelView") && context==DY778Read(owner,@"commentContext") &&
+        context==DY778Read(panel,@"commentContext") && [DY778Read(context,@"plainText") isEqual:self.phrase] &&
+        panel.window && panel.window==self.host.view.window;
+    self.ownedCommentPanel=nil; self.ownedCommentOwner=nil; self.ownedCommentContext=nil;
+    if (same && DY778LiveCanCall(panel,@"dismissPanel","v","")) {
+        DY778LiveCallVoid(panel,@"dismissPanel");
+        [self recordProbe:@"评论发送已确认，已收起本次操作创建的评论面板"];
+    }
+}
 - (BOOL)submitPhraseIfNeeded {
+    if (DY778LiveToolsGuardAuthenticatedAction(@"福袋")) return NO;
     if (![self eligibilityAllowsJoin]) return NO;
     if (!self.phrase.length) return YES;
     if (![self phraseAuthorized]) return YES;
@@ -1862,14 +2595,47 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
         }
         if (![self contextValid] || ![self phraseAuthorized]) return NO;
         [self remember:@"phrase-submitted" phrase:YES];
+        self.commentReceiptPending=YES;
+        NSUInteger generation=self.generation, session=self.session; NSString *key=[self key]; id fragment=self.fragment;
+        __weak typeof(self) weakSelf=self;
+
+        void (^receipt)(BOOL)=^(BOOL success) {
+            dispatch_async(dispatch_get_main_queue(),^{
+                DY778LuckyCoordinator *c=weakSelf;
+                if (!c || c.generation!=generation || c.session!=session || c.fragment!=fragment ||
+                    ![key isEqual:[c key]] || !c.commentReceiptPending || ![c requestValid]) return;
+                c.commentReceiptPending=NO;
+                if (!success) {
+                    [c cancelPending]; c.phase=DY778LuckyManual; c.status=@"口令未发送成功";
+                    c.detail=@"抖音未确认本场口令发送成功，助手已停止；请在官方福袋页面核对条件。";
+                    [c recordProbe:@"口令业务回执失败，未提交报名"]; [c emit]; return;
+                }
+                [c remember:@"phrase-confirmed" phrase:YES]; [c closeConfirmedCommentPanel];
+
+                DY778LiveCallVoid(DY778LiveObject(c.fragment,@"store"),@"p_fetchLotteryInfo");
+                [c recordProbe:@"抖音已确认本场口令发送成功"];
+                c.status=@"口令已发送"; c.detail=@"口令发送已确认，正在继续本场报名。"; [c emit];
+                [c performJoinForGeneration:generation];
+            });
+        };
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,15*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+            DY778LuckyCoordinator *c=weakSelf;
+            if (!c || c.generation!=generation || c.session!=session || c.fragment!=fragment || ![key isEqual:[c key]] ||
+                !c.commentReceiptPending || ![c requestValid]) return;
+            [c cancelPending]; c.phase=DY778LuckyManual; c.status=@"口令发送尚未确认";
+            c.detail=@"未收到抖音的口令发送回执，助手已停止。不会重复发送，请在官方页面核对。";
+            [c recordProbe:@"口令回执超时，未提交报名"]; [c emit];
+        });
         [self recordProbe:@"正在提交本场口令"];
         [self announce:@"phrase-submitted" message:@"正在提交本场口令"];
-        if (direct) ((void (*)(id, SEL, id, id, id))objc_msgSend)(comment, NSSelectorFromString(@"sendComment:commentContext:completion:"), self.phrase, context, nil);
-        else if (storePath) ((void (*)(id,SEL,id,id))objc_msgSend)(comment,NSSelectorFromString(@"sendCommentWithCommentContext:completion:"),context,nil);
+        id previousCommentPanel=DY778Read(draftOwner,@"commentV3PanelView");
+        if (direct) ((void (*)(id, SEL, id, id, id))objc_msgSend)(comment, NSSelectorFromString(@"sendComment:commentContext:completion:"), self.phrase, context, receipt);
+        else if (storePath) ((void (*)(id,SEL,id,id))objc_msgSend)(comment,NSSelectorFromString(@"sendCommentWithCommentContext:completion:"),context,receipt);
         else ((void (*)(id, SEL, id, long long, id, id, id))objc_msgSend)(comment,
-            NSSelectorFromString(@"sendComment:enterSource:requestSource:trackParams:completion:"), self.phrase, 0, nil, @{}, nil);
-        [self recordProbe:@"口令已提交"];
-        [self announce:@"phrase-awaiting" message:@"口令已提交 · 正在继续参与"];
+            NSSelectorFromString(@"sendComment:enterSource:requestSource:trackParams:completion:"), self.phrase, 0, nil, @{}, receipt);
+        [self captureCommentPanelFrom:draftOwner previous:previousCommentPanel];
+        [self recordProbe:@"口令已提交，等待抖音发送回执"];
+        [self announce:@"phrase-awaiting" message:@"口令已提交 · 等待发送确认"];
         return YES;
     } @catch (__unused NSException *exception) {
         self.detail = @"口令提交未完成，请在官方页面核对。";
@@ -1878,17 +2644,35 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     }
 }
 - (void)performJoinForGeneration:(NSUInteger)generation {
+    if (DY778LiveIdentityAutomaticActionsPaused()) {
+        [self cancelPending];
+        return;
+    }
     if (![self contextValid] || self.generation != generation || self.paused || !DY778Bool(@"lucky.enabled")) return;
+    if (self.commentReceiptPending) return;
+    if ([DY778String(@"lucky.mode") isEqual:@"auto"] && !self.officialContinuation &&
+        ![self.history[[self key] ?: @""][@"phrase"] boolValue] && ![self automaticWindowOpen]) {
+        [self cancelPending]; self.attemptedKey=nil; self.phase=DY778LuckyAvailable;
+        self.status=@"等待参与时机"; [self emit]; return;
+    }
     if (![self eligibilityAllowsJoin]) {
         [self cancelPending]; self.phase = DY778LuckyAvailable;
         self.attemptedKey = nil; self.status = @"等待参与资格确认"; [self emit]; return;
     }
+    if (self.phrase.length && ![self phraseAuthorized]) return;
+    NSDictionary *receipt=self.history[[self key] ?: @""];
+    if (self.phrase.length && [receipt[@"phrase"] boolValue] && ![receipt[@"phraseConfirmed"] boolValue]) {
+        [self cancelPending]; self.phase=DY778LuckyManual; self.status=@"口令发送尚未确认";
+        self.detail=@"本场口令已经提交但没有成功回执；请在官方页面核对，不会重复发送。"; [self emit]; return;
+    }
     BOOL automatic = [DY778String(@"lucky.mode") isEqual:@"auto"];
-    if (automatic && [self ownsVisiblePanel]) {
+    BOOL officialVisible=[self officialPanelVisible];
+    if (automatic && ((officialVisible && !self.officialContinuation) ||
+        (DY778LiveAssistantPresentationBlocksAutomation(self.host) && !(officialVisible && self.officialContinuation)))) {
         [self cancelPending]; self.phase = DY778LuckyManual; self.status = @"已打开福袋面板";
         self.detail = @"本场已有打开的面板，助手不会接管你的操作。"; [self emit]; return;
     }
-    if (automatic && !DY778LuckyQuietHooksReady) {
+    if (automatic && !self.officialContinuation && !DY778LuckyQuietHooksReady) {
         [self cancelPending]; self.phase = DY778LuckyManual; self.status = @"静默报名暂不可用";
         self.detail = @"当前版本未提供可用的静默容器，本场已跳过。"; [self emit]; return;
     }
@@ -1920,29 +2704,33 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
         [self emit]; return;
     }
     if (plan & DY778LuckyPlanPhrase) {
-        self.status = @"口令已提交"; self.detail = @"正在同步参与条件，随后提交本场报名。"; [self emit];
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),dispatch_get_main_queue(),^{
-            DY778LuckyCoordinator *c = weakSelf;
-            if (c && c.generation == generation && [c contextValid]) [c performJoinForGeneration:generation];
-        });
+        self.status = @"等待口令发送确认"; self.detail = @"抖音确认口令发送成功后，将继续本场报名。"; [self emit];
         return;
     }
     self.phase = DY778LuckyOpening; self.status = @"正在提交报名";
     [self announce:@"opening" message:automatic ? @"正在静默处理本场报名" : @"正在打开本场官方福袋页面"];
-    self.detail = @"正在提交本场免费报名，参与结果等待抖音确认。";
-    self.confirmationRefreshes = 0; self.confirmationRefreshedAt = 0; self.joinActionSent = NO; self.openedAt = CACurrentMediaTime();
-    self.webCandidates = [NSHashTable weakObjectsHashTable]; self.probeIndex = 0; self.lastProbeStatus = nil;
+    self.detail = @"正在提交本场报名，参与结果等待抖音确认。";
+    self.confirmationRefreshes = 0; self.confirmationRefreshedAt = 0;
+    self.taskRecheckAt=0; self.taskRechecks=0;
+    self.joinActionSent=[self.history[[self key] ?: @""][@"submitted"] boolValue]; self.openedAt = CACurrentMediaTime();
+    self.probeOrder=[NSMapTable weakToStrongObjectsMapTable];
+    self.webCandidates = [NSHashTable weakObjectsHashTable]; self.probeIndex = 0; self.lastProbeStatus = nil; self.pageReloaded = NO;
     self.requestScene = self.host.view.window.windowScene;
     self.activeWebToken = [NSString stringWithFormat:@"%@/%lu", [self key], (unsigned long)generation];
-    self.quietToken = automatic ? self.activeWebToken : nil;
-    self.quietFragment = automatic ? self.fragment : nil;
+    BOOL quiet=automatic && !self.officialContinuation;
+    self.quietToken = quiet ? self.activeWebToken : nil;
+    self.quietFragment = quiet ? self.fragment : nil;
     objc_setAssociatedObject(self.fragment,&DY778LuckyQuietRequestKey,self.quietToken,OBJC_ASSOCIATION_COPY_NONATOMIC);
-    self.openedPanelByAssistant = ![DY778Read(self.fragment, @"lotteryPannelViewShowing") boolValue] && ![self ownsVisiblePanel];
-    self.openedPanel = nil;
-    self.openingAuthorized = YES; self.presentationDeadline = automatic ? 0 : CACurrentMediaTime() + 42;
+    self.openedPanelByAssistant = !self.officialContinuation && ![DY778Read(self.fragment, @"lotteryPannelViewShowing") boolValue] && ![self ownsVisiblePanel];
+    self.openedPanel = self.officialContinuation ? DY778Read(self.fragment,@"hybridLotteryPanel") : nil;
+    self.openingAuthorized = YES; self.presentationDeadline = quiet ? 0 : CACurrentMediaTime() + 42;
     [self remember:@"opened" phrase:NO];
-    @try { if (![DY778Read(self.fragment, @"lotteryPannelViewShowing") boolValue]) DY778LiveCallVoid(self.fragment, @"openLotteryPage"); }
+    id commentOwner=[self commentPanelOwner], previousCommentPanel=DY778Read(commentOwner,@"commentV3PanelView");
+    @try { if (!self.officialContinuation && ![DY778Read(self.fragment, @"lotteryPannelViewShowing") boolValue]) {
+        DY778LiveCallVoid(self.fragment, @"openLotteryPage");
+        [self captureCommentPanelFrom:commentOwner previous:previousCommentPanel];
+        [self closeConfirmedCommentPanel];
+    } }
     @catch (__unused NSException *exception) {
         self.openingAuthorized = NO; [self cancelPending]; self.phase = DY778LuckyManual;
         self.status = @"福袋页面未打开"; self.detail = @"请点击直播间原有福袋图标重试。";
@@ -1978,16 +2766,70 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     [self cancelPending]; self.phase = DY778LuckyManual;
     self.status = quiet ? @"本场未确认参与" : submitted ? @"等待平台确认" : @"请在页面内参与";
     self.detail = quiet ? @"本场尚未取得抖音的参与确认，助手已停止。可自行打开官方福袋核对状态。" : submitted ? @"参与操作已提交，但尚未取得抖音的参与确认。请以官方页面显示为准，助手不会重复点击。" :
-        @"当前福袋页面未出现可确认的免费参与按钮。可直接在官方页面操作，助手已停止尝试。";
+        @"当前福袋页面未出现可确认的参与按钮。可直接在官方页面操作，助手已停止尝试。";
     [self announce:submitted ? @"unconfirmed" : @"manual" message:submitted ? @"尚未确认报名 · 请查看福袋" : @"未完成报名 · 请查看剩余条件"]; [self emit];
+}
+- (BOOL)awaitingFanConfirmation {
+    if (!self.needsFanJoin || self.needsFollow || !self.fanAttemptToken.length ||
+        ![self.fanAttemptToken isEqual:self.activeWebToken] || !DY778Bool(@"lucky.allowFanJoin") ||
+        ![DY778String(@"lucky.mode") isEqual:@"auto"] || DY778LiveIdentityAutomaticActionsPaused()) return NO;
+    UIView *panel=self.quietToken.length ? self.quietContainer : DY778LuckyPanelView(DY778LiveObject(self.fragment,@"hybridLotteryPanel"));
+    NSDictionary *actions=self.history[[self key] ?: @""];
+    return panel.window && panel==self.fanAttemptPanel && [actions[@"fan"] boolValue] && ![actions[@"fanConfirm"] boolValue];
+}
+- (void)reserveStep:(NSString *)step {
+    if ([step isEqual:@"fanConfirm"]) {
+        [self remember:step phrase:NO];
+        self.taskRechecks=0; self.taskRecheckAt=CACurrentMediaTime()+1.5;
+        self.status=@"已确认 1 钻入团，正在核对资格";
+        [self recordProbe:@"已选择「确认并不再提醒」，等待本场入团回执"];
+        return;
+    }
+    if (self.needsFanJoin && !self.needsFollow && ![step isEqual:@"follow"]) {
+        self.fanAttemptToken=self.activeWebToken;
+        self.fanAttemptPanel=self.quietToken.length ? self.quietContainer : DY778LuckyPanelView(DY778LiveObject(self.fragment,@"hybridLotteryPanel"));
+    }
+    if ([step isEqual:@"follow"] || [step isEqual:@"fan"]) {
+        [self remember:step phrase:NO];
+        self.taskRechecks=0; self.taskRecheckAt=CACurrentMediaTime()+1.5;
+        self.status=[step isEqual:@"fan"] ? @"正在核对入团结果" : @"正在核对关注结果";
+    } else {
+        if (self.needsFanJoin) [self remember:@"fan" phrase:NO];
+        self.joinActionSent=YES; self.phase=DY778LuckySubmitted;
+        [self remember:@"submitted" phrase:NO];
+    }
 }
 - (void)poll:(NSUInteger)generation {
     if (!DY778Bool(@"lucky.enabled") || self.paused || self.evaluating || self.generation != generation || ![self requestValid]) return;
     if (self.quietToken.length && ![self contextValid]) { [self cancelPending]; return; }
+    BOOL confirming=[self awaitingFanConfirmation];
+    if (self.fanAttemptToken && !DY778Bool(@"lucky.allowFanJoin")) { [self finishUnconfirmed]; return; }
+    if ((!self.joinActionSent || confirming) && (self.requiresFans || self.requiresFollow)) {
+        if (self.eligibilityPending) { [self queuePoll:generation]; return; }
+        if (self.taskRecheckAt>0) {
+            if (CACurrentMediaTime()>=self.taskRecheckAt) {
+                self.taskRecheckAt=0; self.taskRechecks++; self.eligibilityCheckedAt=0;
+            } else if (!confirming) { [self queuePoll:generation]; return; }
+        }
+        if (![self eligibilityAllowsJoin]) {
+            if (self.eligibilityPending) [self queuePoll:generation]; else [self finishUnconfirmed];
+            return;
+        }
+        NSDictionary *actions=self.history[[self key] ?: @""];
+        confirming=[self awaitingFanConfirmation];
+        if ((self.needsFollow && [actions[@"follow"] boolValue]) || (self.needsFanJoin && [actions[@"fan"] boolValue])) {
+
+            NSUInteger limit=self.needsFanJoin ? 5 : 2;
+            if (self.taskRechecks>=limit || DY778LuckyRequestExpired(self.openedAt,CACurrentMediaTime())) { [self finishUnconfirmed]; return; }
+            if (!self.taskRecheckAt) self.taskRecheckAt=CACurrentMediaTime()+1.5;
+            if (!confirming) { [self queuePoll:generation]; return; }
+        }
+    }
+    if (generation!=self.generation || ![self requestValid]) return;
     if (self.needsManualConditions) { [self finishUnconfirmed]; return; }
     [self participationChanged:self.fragment]; if (self.generation != generation || self.phase == DY778LuckyJoined) return;
     if (DY778LuckyRequestExpired(self.openedAt, CACurrentMediaTime())) { [self finishUnconfirmed]; return; }
-    if (self.phase == DY778LuckySubmitted && DY778LuckyShouldRefreshParticipation(self.confirmationRefreshes,
+    if (CACurrentMediaTime() - self.openedAt >= 2 && DY778LuckyShouldRefreshParticipation(self.confirmationRefreshes,
         self.confirmationRefreshedAt, CACurrentMediaTime())) {
         self.confirmationRefreshes++; self.confirmationRefreshedAt = CACurrentMediaTime();
         DY778LiveCallVoid(DY778LiveObject(self.fragment,@"store"),@"p_fetchLotteryInfo");
@@ -1995,20 +2837,22 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     }
     id panel = DY778LiveObject(self.fragment, @"hybridLotteryPanel");
     UIView *view = self.quietToken.length ? self.quietContainer : DY778LuckyPanelView(panel);
-    if (self.openedPanelByAssistant && !self.openedPanel) self.openedPanel = panel;
+    if ((self.openedPanelByAssistant || self.officialContinuation) && !self.openedPanel) self.openedPanel = panel;
     if (self.pendingManual) { [self finishUnconfirmed]; return; }
 
+    BOOL ownedPanel=self.quietToken.length ? view==self.quietContainer :
+        (self.openedPanelByAssistant || self.officialContinuation) && panel && panel==self.openedPanel && view==DY778LuckyPanelView(panel);
+    BOOL taskOnly=self.needsFanJoin || self.needsFollow || self.fanAttemptToken.length>0;
+    if (taskOnly && (!ownedPanel || !view.window)) { [self queuePoll:generation]; return; }
     NSMutableArray<WKWebView *> *candidates = [NSMutableArray array];
     if (DY778LuckyWebVisible(self.activeWebView)) [candidates addObject:self.activeWebView];
     NSMutableArray *validCandidates = [NSMutableArray array];
     for (WKWebView *web in self.webCandidates.allObjects)
         if (DY778LuckyWebVisible(web) && ![candidates containsObject:web]) [validCandidates addObject:web];
     [candidates addObjectsFromArray:validCandidates];
-    [self.webCandidates removeAllObjects];
-    for (WKWebView *web in validCandidates) [self.webCandidates addObject:web];
     NSUInteger budget = 1200;
     DY778LuckyCollectWebViews(view, 0, &budget, candidates);
-    if (!self.quietToken.length && !DY778LuckyWebVisible(self.activeWebView)) {
+    if (!self.quietToken.length && !DY778LuckyWebVisible(self.activeWebView) && !taskOnly) {
         UIView *topView = DY778TopController().viewIfLoaded;
         if (!self.requestScene || topView.window.windowScene == self.requestScene) DY778LuckyCollectWebViews(topView, 0, &budget, candidates);
         NSArray *windows = self.requestScene.windows ?: (self.host.view.window ? @[self.host.view.window] : @[]);
@@ -2021,27 +2865,44 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     NSMutableArray<WKWebView *> *visible = [NSMutableArray array];
     for (WKWebView *web in candidates)
         if (DY778LuckyWebVisible(web) && (!self.requestScene || web.window.windowScene == self.requestScene) &&
-            (!self.quietToken.length || [web isDescendantOfView:self.quietContainer])) [visible addObject:web];
-    WKWebView *web = self.activeWebView && [visible containsObject:self.activeWebView] ? self.activeWebView :
-        (visible.count ? visible[self.probeIndex++ % visible.count] : nil);
-    if (!web) {
-        if (!self.quietToken.length && !view.window) {
-            UIViewController *top = DY778TopController();
-            if (!self.requestScene || top.view.window.windowScene == self.requestScene) view = top.viewIfLoaded;
+            (!self.quietToken.length || [web isDescendantOfView:self.quietContainer]) &&
+            (!taskOnly || web==view || [web isDescendantOfView:view])) [visible addObject:web];
+
+    if (self.activeWebView && ![visible containsObject:self.activeWebView]) self.activeWebView=nil;
+    WKWebView *web=self.activeWebView;
+    if (!web || web.isLoading) {
+        NSUInteger oldest=NSUIntegerMax;
+        for (WKWebView *candidate in visible) {
+            if (candidate.isLoading) continue;
+            NSUInteger order=[[self.probeOrder objectForKey:candidate] unsignedIntegerValue];
+            if (order<oldest) { oldest=order; web=candidate; }
         }
-        BOOL pageSubmitted = NO, paymentRequired = NO;
-        NSArray<DY778LuckyJoinTarget *> *targets = view.window ? DY778LuckyNativeTargets(view,&pageSubmitted,&paymentRequired) : @[];
-        DY778LuckyJoinTarget *target = targets.count == 1 ? targets.firstObject : nil;
-        if (target && !self.joinActionSent && DY778LuckyCanActivate([self requestValid], DY778LuckyVisibleInPanel(target.view,view), target.enabled,
-            (unsigned)targets.count, NO, paymentRequired, DY778LuckyButtonJoin)) {
-            @try { DY778LuckyActivateTarget(target,view,^{
-                self.joinActionSent = YES; self.phase = DY778LuckySubmitted;
-                [self remember:@"submitted" phrase:NO]; [self recordProbe:@"已执行官方原生参与按钮，等待参与确认"];
-            }); } @catch (__unused NSException *exception) { [self recordProbe:@"原生参与操作未完成，正在继续匹配页面"]; }
-        } else if (pageSubmitted) [self recordProbe:@"官方页面显示已参与，正在核对平台状态"];
-        else [self recordProbe:@"等待官方参与页面完成挂载"];
-        [self queuePoll:generation]; return;
     }
+    if (web) [self.probeOrder setObject:@(++self.probeIndex) forKey:web];
+
+    if (!web || taskOnly) {
+        BOOL pageSubmitted = NO, paymentRequired = NO;
+        NSArray<DY778LuckyJoinTarget *> *targets = ownedPanel && view.window ? DY778LuckyNativeTargets(view,&pageSubmitted,&paymentRequired,self.needsFanJoin,self.needsFollow,self.fanPriceInConditions,confirming) : @[];
+        DY778LuckyJoinTarget *target = targets.count == 1 ? targets.firstObject : nil;
+        if (target && (confirming ? ([target.step isEqual:@"fanConfirm"] && [self awaitingFanConfirmation]) : !self.joinActionSent) &&
+            (!self.needsFanJoin || DY778Bool(@"lucky.allowFanJoin")) && [self contextValid] && DY778LuckyCanActivate([self requestValid], DY778LuckyVisibleInPanel(target.view,view), target.enabled,
+            (unsigned)targets.count, NO, paymentRequired, DY778LuckyButtonJoin)) {
+            id commentOwner=[self commentPanelOwner], previousCommentPanel=DY778Read(commentOwner,@"commentV3PanelView");
+            @try { DY778LuckyActivateTarget(target,view,^{
+                [self reserveStep:target.step];
+                if (!confirming) [self recordProbe:@"已执行官方按钮，等待平台确认"];
+            });
+                [self captureCommentPanelFrom:commentOwner previous:previousCommentPanel];
+                [self closeConfirmedCommentPanel];
+            } @catch (__unused NSException *exception) { [self recordProbe:@"原生参与操作未完成，正在继续匹配页面"]; }
+        } else if (pageSubmitted) {
+            self.phase = DY778LuckySubmitted; self.joinActionSent = YES;
+            [self recordProbe:@"官方页面显示已参与，正在核对平台状态"];
+        }
+        else if (!web) [self recordProbe:confirming ? @"正在等待本场 1 钻确认或入团回执" : @"等待官方参与页面完成挂载"];
+        if (!web || target || pageSubmitted || paymentRequired) { [self queuePoll:generation]; return; }
+    }
+    if (!web) { [self queuePoll:generation]; return; }
     if (web.isLoading) { [self queuePoll:generation]; return; }
     NSNumber *ready = objc_getAssociatedObject(web, &DY778LuckyWebReadyKey);
     NSNumber *attached = objc_getAssociatedObject(web, &DY778LuckyWebAttachedKey);
@@ -2050,41 +2911,92 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     BOOL ownerBound = view && (web == view || [web isDescendantOfView:view]);
     BOOL requestBound = ready.doubleValue >= self.openedAt || attached.doubleValue >= self.openedAt;
     NSDictionary *parameters = @{@"room":self.roomID, @"lottery":self.lotteryID, @"token":self.activeWebToken,
-        @"hasPhrase":@(self.phrase.length > 0), @"phraseSubmitted":@([self.history[[self key] ?: @""][@"phrase"] boolValue]),
+        @"confirmFan":@(confirming), @"afterFan":@(self.fanAttemptToken.length>0), @"fanPrice":@(self.fanPriceInConditions), @"joinSubmitted":@(self.joinActionSent), @"fan":@(self.needsFanJoin), @"follow":@(self.needsFollow),
+        @"hasPhrase":@(self.phrase.length > 0), @"phraseSubmitted":@([self.history[[self key] ?: @""][@"phraseConfirmed"] boolValue]),
         @"ownerBound":@(ownerBound), @"requestBound":@(requestBound), @"deadline":@((NSDate.date.timeIntervalSince1970 + 3) * 1000)};
     NSData *jsonData = [NSJSONSerialization dataWithJSONObject:parameters options:0 error:nil];
     if (!jsonData) { [self finishUnconfirmed]; return; }
     NSString *script = [NSString stringWithFormat:@"(%@)(%@)",DY778LuckyJoinFunction,[[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]];
     self.evaluating = YES; self.evaluatingWebView = web;
+    NSUInteger evaluation = ++self.evaluationSerial;
     __weak typeof(self) weakSelf = self;
     [web evaluateJavaScript:script inFrame:nil inContentWorld:WKContentWorld.pageWorld completionHandler:^(id result,NSError *error) {
         DY778LuckyCoordinator *c = weakSelf;
-        if (!c || c.generation != generation) return;
-        c.evaluating = NO; c.evaluatingWebView = nil;
+        if (!c || c.generation != generation || c.evaluationSerial != evaluation) return;
+        c.evaluationSerial++; c.evaluating = NO; c.evaluatingWebView = nil;
         if (![c requestValid] || c.paused || !DY778Bool(@"lucky.enabled")) { [c cancelPending]; return; }
         NSString *status = DY778LiveString(result);
         if (error) {
+            if (c.activeWebView==web) c.activeWebView=nil;
             [c recordProbe:[NSString stringWithFormat:@"网页执行返回错误 %ld，正在重试",(long)error.code]];
+        } else if ([@[@"ready:fan",@"ready:fanConfirm",@"ready:follow",@"ready:join"] containsObject:status]) {
+
+            NSString *step=[status substringFromIndex:6];
+            UIView *currentPanel=c.quietToken.length ? c.quietContainer : DY778LuckyPanelView(DY778LiveObject(c.fragment,@"hybridLotteryPanel"));
+            if (!view || !ownerBound || currentPanel!=view || !DY778LuckyWebVisible(web) || (web!=view && ![web isDescendantOfView:view]) ||
+                ![c contextValid] || (!confirming && c.joinActionSent) || ![c eligibilityAllowsJoin] || c.generation!=generation ||
+                ([step isEqual:@"fanConfirm"]!=confirming) || (confirming && ![c awaitingFanConfirmation]) ||
+                (c.needsFanJoin && !DY778Bool(@"lucky.allowFanJoin")) ||
+                (!c.needsFanJoin && !c.needsFollow) || c.needsFanJoin!=[parameters[@"fan"] boolValue] ||
+                c.fanPriceInConditions!=[parameters[@"fanPrice"] boolValue] || c.needsFollow!=[parameters[@"follow"] boolValue] || ([step isEqual:@"fan"] && !c.needsFanJoin) ||
+                ([step isEqual:@"follow"] && !c.needsFollow)) {
+                if (c.generation==generation) [c finishUnconfirmed];
+                return;
+            }
+            NSMutableDictionary *commit=[parameters mutableCopy];
+            commit[@"commit"]=step;
+            commit[@"deadline"]=@((NSDate.date.timeIntervalSince1970+1)*1000);
+            NSData *payload=[NSJSONSerialization dataWithJSONObject:commit options:0 error:nil];
+            if (!payload) { [c finishUnconfirmed]; return; }
+            NSString *json=[[NSString alloc] initWithData:payload encoding:NSUTF8StringEncoding];
+            c.activeWebView=web;
+            [c reserveStep:step];
+            [web evaluateJavaScript:[NSString stringWithFormat:@"(%@)(%@)",DY778LuckyJoinFunction,json]
+                            inFrame:nil inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+            [c emit];
+        } else if ([status isEqual:@"confirm-wait"]) {
+            if (visible.count>1) c.activeWebView=nil;
+            [c recordProbe:@"正在等待本场 1 钻确认或入团回执"];
         } else if ([@[@"clicked",@"submitted",@"already",@"waiting",@"manual"] containsObject:status]) {
             c.activeWebView = web;
             if ([@[@"clicked",@"submitted",@"already"] containsObject:status]) {
                 c.joinActionSent = YES; c.phase = DY778LuckySubmitted;
                 c.status = [status isEqual:@"already"] ? @"页面显示已参与" : @"正在确认参与结果";
-                c.detail = @"正在核对平台状态；参与按钮仍未响应时会自动补试。";
+                c.detail = @"参与操作已提交，正在核对抖音的报名回执，不会重复点击。";
                 if ([status isEqual:@"clicked"]) [c remember:@"submitted" phrase:NO];
                 [c recordProbe:[status isEqual:@"already"] ? @"官方网页显示参与成功，等待原生确认" :
                     [status isEqual:@"clicked"] ? @"已完整触发官方参与按钮的点击与触摸事件" : @"参与操作已发送，等待页面状态更新"];
                 [c emit];
-            } else [c recordProbe:[status isEqual:@"manual"] ? @"已找到福袋页面，等待可直接参与的按钮" : @"已找到福袋页面，等待按钮就绪"];
+            } else {
+                [c recordProbe:[status isEqual:@"manual"] ? @"已找到福袋页面，等待可直接参与的按钮" : @"已找到福袋页面，等待按钮就绪"];
+                if (visible.count>1) c.activeWebView=nil;
+                if (ownerBound && visible.count==1 && !c.fanAttemptToken && c.phrase.length && !c.joinActionSent && !c.pageReloaded && CACurrentMediaTime() - c.openedAt >= 10) {
+                    c.pageReloaded = YES; c.activeWebView = nil;
+                    [c recordProbe:@"评论已提交，正在刷新官方页面的参与条件"];
+                    [web reload];
+                }
+            }
         } else {
             if (c.activeWebView == web) c.activeWebView = nil;
-            [c recordProbe:[status isEqual:@"context"] ? @"页面场次不匹配，正在查找当前福袋" :
+            if (visible.count>1 && taskOnly) [c recordProbe:@"正在本场福袋内匹配参与控件"];
+            else [c recordProbe:[status isEqual:@"context"] ? @"页面场次不匹配，正在查找当前福袋" :
                 [status isEqual:@"page-missing"] ? @"页面未找到参与容器" : @"此网页尚未出现福袋按钮，继续检查其他页面"];
         }
         [c queuePoll:generation];
     }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,4*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+        DY778LuckyCoordinator *c = weakSelf;
+        if (!c || c.generation != generation || c.evaluationSerial != evaluation || !c.evaluating) return;
+        c.evaluationSerial++; c.evaluating = NO; c.evaluatingWebView = nil;
+        if (c.activeWebView == web) c.activeWebView = nil;
+        [c recordProbe:@"官方页面暂未响应，正在重新核对报名状态"]; [c queuePoll:generation];
+    });
 }
 - (void)openOfficial {
+    if (DY778LiveToolsGuardAuthenticatedAction(@"福袋")) {
+        [self cancelPending];
+        return;
+    }
     if (![self contextValid] || !self.lotteryID.length) {
         DY778LuckyToast(@"当前福袋已变化，请回到直播间查看。"); return;
     }
@@ -2484,8 +3396,12 @@ static void DY778LotteryStart(id self, SEL cmd) {
     DY778QueueLiveObservation(self, NO, NO);
 }
 static void DY778LotteryEnd(id self, SEL cmd, long long result) {
+    NSString *ended=DY778LotteryID(DY778Read(DY778Read(self,@"store"),@"currentLottery"));
     ((void (*)(id, SEL, long long))DY778OrigLotteryEnd)(self, cmd, result);
-    DY778LiveMain(^{ [[DY778LuckyCoordinator shared] lotteryEnded:self]; });
+    DY778LiveMain(^{
+        DY778LuckyCoordinator *c=[DY778LuckyCoordinator shared];
+        if (ended.length && [ended isEqual:c.lotteryID]) [c lotteryEnded:self];
+    });
 }
 static void DY778Participation(id self, SEL cmd) {
     ((void (*)(id, SEL))DY778OrigParticipation)(self, cmd);

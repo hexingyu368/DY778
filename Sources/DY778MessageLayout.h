@@ -69,9 +69,22 @@ static inline int DY778LayoutRightPlace(DY778LayoutRect bounds, DY778LayoutRect 
     }
     return 0;
 }
+static inline DY778LayoutRect DY778MirrorColumn(DY778LayoutRect r, DY778LayoutRect bounds) {
+    r.x=bounds.x+bounds.width-(r.x-bounds.x)-r.width; return r;
+}
+static inline int DY778LayoutLeftPlace(DY778LayoutRect bounds, DY778LayoutRect bubble, DY778LayoutItem item,
+    const DY778LayoutRect *obstacles, size_t count, DY778LayoutRect *result) {
+    DY778LayoutRect mirrored[132], placed;
+    if (count>132 || (count && !obstacles)) return 0;
+    for (size_t i=0;i<count;i++) mirrored[i]=DY778MirrorColumn(obstacles[i],bounds);
+    DY778LayoutRect r=DY778LayoutCandidate(DY778MirrorColumn(bubble,bounds),item.width,item.height,DY778LayoutRight,0);
+    if (!DY778LayoutRightPlace(bounds,r,mirrored,count,&placed)) return 0;
+    *result=DY778MirrorColumn(placed,bounds); return 1;
+}
 static inline int DY778LayoutPlace(DY778LayoutRect bounds, DY778LayoutRect bubble, DY778LayoutItem item, int outgoing,
     const DY778LayoutRect *obstacles, size_t count, DY778LayoutRect *result, DY778LayoutPosition *resolved) {
     if (!isfinite(item.width + item.height) || item.width <= 0 || item.height <= 0) return 0;
+    if (item.position==DY778LayoutLeft && DY778LayoutLeftPlace(bounds,bubble,item,obstacles,count,result)) { *resolved=DY778LayoutLeft; return 1; }
     DY778LayoutPosition order[3] = {DY778LayoutRight, DY778LayoutBelow, DY778LayoutAbove};
     if (item.position == DY778LayoutBelow || item.position == DY778LayoutAbove) order[0] = item.position;
     if (item.position == DY778LayoutBelow) { order[1] = DY778LayoutRight; order[2] = DY778LayoutAbove; }
@@ -183,5 +196,80 @@ static inline DY778DecorationLayoutResult DY778ComputeDecorationLayout(DY778Layo
         }
     }
     return result;
+}
+
+static inline DY778DecorationLayoutResult DY778ChatLayout(DY778LayoutRect bounds, DY778LayoutRect bubble,
+    DY778LayoutRect primary, DY778LayoutItem time, DY778LayoutItem recall, DY778LayoutItem edit,
+    int outgoing, const DY778LayoutRect *obstacles, size_t count) {
+    int side=outgoing ? DY778LayoutLeft : DY778LayoutRight;
+    if (outgoing && time.position==DY778LayoutRight) time.position=DY778LayoutLeft;
+    int sameAnchor=bubble.x==primary.x && bubble.y==primary.y && bubble.width==primary.width && bubble.height==primary.height;
+    DY778LayoutItem hidden={0};
+    DY778DecorationLayoutResult r=DY778ComputeDecorationLayout(bounds,bubble,sameAnchor ? time : hidden,recall,edit,outgoing,obstacles,count);
+    if (r.visible[0] || !time.visible || count>128 || (count && !obstacles) || bounds.width<24 || bounds.height<12 ||
+        !isfinite(bounds.x+bounds.y+bounds.width+bounds.height+primary.x+primary.y+primary.width+primary.height+time.width+time.height) ||
+        primary.width<=0 || primary.height<=0 || time.width<=0 || time.height<=0) return r;
+    DY778LayoutRect occupied[132],status[2]; size_t n=0,k=0;
+    for (size_t i=0;i<count;i++) occupied[n++]=obstacles[i];
+    for (int i=1;i<=2;i++) if (r.visible[i]) { status[k++]=r.frames[i]; occupied[n++]=r.frames[i]; }
+    occupied[n++]=primary;
+    time.width=fmin(time.width,bounds.width-8); time.height=fmin(time.height,bounds.height-4);
+    DY778LayoutPosition resolved; DY778LayoutRect frame;
+    if (DY778LayoutPlace(bounds,primary,time,outgoing,occupied,n,&frame,&resolved)) {
+        r.frames[0]=frame; r.visible[0]=1; r.positions[0]=resolved; return r;
+    }
+
+    double space=outgoing ? primary.x-bounds.x-9 : bounds.x+bounds.width-primary.x-primary.width-9;
+    if (space<time.width && space>=fmax(40,time.width*.72)) {
+        DY778LayoutItem small=time; small.width=space; small.position=side;
+        if (DY778LayoutPlace(bounds,primary,small,outgoing,occupied,n,&frame,&resolved)) {
+            r.frames[0]=frame; r.visible[0]=1; r.positions[0]=resolved; return r;
+        }
+    }
+
+    double xs[]={bounds.x+4,bounds.x+bounds.width-time.width-4};
+    double ys[]={fmax(bounds.y+2,fmin(bounds.y+bounds.height-time.height-2,primary.y+(primary.height-time.height)/2)),bounds.y+bounds.height-time.height-2,bounds.y+2};
+    for (int pass=0;pass<2;pass++) for (int y=0;y<3;y++) for (int j=0;j<2;j++) {
+        frame=(DY778LayoutRect){xs[outgoing ? j : 1-j],ys[y],time.width,time.height};
+        if (DY778LayoutFits(frame,bounds,pass ? status : occupied,pass ? k : n)) {
+            r.frames[0]=frame; r.visible[0]=1; r.positions[0]=side; return r;
+        }
+    }
+
+    if (k && bounds.width >= 80 && bounds.height >= 16) {
+        double clockWidth = fmin(time.width, floor((bounds.width - 12) * .48));
+        double reserved = clockWidth + 4;
+        DY778LayoutRect rest = bounds;
+        rest.width -= reserved;
+        if (outgoing) rest.x += reserved;
+        frame = (DY778LayoutRect){outgoing ? bounds.x + 4 : bounds.x + bounds.width - clockWidth - 4,
+                                  ys[0], clockWidth, time.height};
+        DY778DecorationLayoutResult packed = DY778ComputeDecorationLayout(rest, bubble, hidden, recall, edit, outgoing, obstacles, count);
+        if ((!recall.visible || (packed.visible[1] && DY778LayoutFits(packed.frames[1], rest, NULL, 0))) &&
+            (!edit.visible || (packed.visible[2] && DY778LayoutFits(packed.frames[2], rest, NULL, 0)))) {
+            packed.visible[0] = 1;
+            packed.positions[0] = side;
+            packed.frames[0] = frame;
+            return packed;
+        }
+    }
+    return r;
+}
+
+static inline int DY778ClockLane(DY778LayoutRect bounds, DY778LayoutRect content, DY778LayoutRect primary,
+    DY778LayoutItem clock, int above, int outgoing, DY778LayoutRect *frame) {
+    if (!frame || !clock.visible || !isfinite(bounds.x+bounds.y+bounds.width+bounds.height+
+        content.x+content.y+content.width+content.height+primary.x+primary.y+primary.width+primary.height+clock.width+clock.height) ||
+        bounds.width<12 || bounds.height<=0 || content.width<=0 || content.height<=0 ||
+        primary.width<=0 || primary.height<=0 || clock.width<=0 || clock.height<=0) return 0;
+    double top=above ? bounds.y : content.y+content.height;
+    double bottom=above ? content.y : bounds.y+bounds.height;
+    if (bottom-top<clock.height+4 || top<bounds.y || bottom>bounds.y+bounds.height) return 0;
+    double width=fmin(clock.width,bounds.width-8);
+    double x=outgoing ? primary.x+primary.width-width : primary.x;
+    DY778LayoutRect candidate={fmax(bounds.x+4,fmin(x,bounds.x+bounds.width-width-4)),top+(bottom-top-clock.height)/2,width,clock.height};
+    if (!DY778LayoutFits(candidate,bounds,NULL,0) || DY778LayoutIntersects(candidate,content)) return 0;
+    *frame=candidate;
+    return 1;
 }
 #endif

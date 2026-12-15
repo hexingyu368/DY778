@@ -97,6 +97,12 @@ NSDictionary *DY778FansPerson(id object) {
         room = DY778FansString(DY778FansFirst(details, @[@"id_str", @"id", @"id_p", @"room_id", @"roomID"]));
     }
     NSMutableDictionary *person = [@{@"uid": uid, @"secUID": sec, @"name": DY778FansString(DY778FansFirst(object, @[@"name", @"nickname", @"nickName"])), @"handle": handle, @"avatarURL": avatar, @"roomID": DY778FansUID(room) ? room : @"0", @"signature": DY778FansString(DY778FansFirst(object,@[@"signature",@"bio"])), @"ipLocation": DY778FansString(DY778FansFirst(object,@[@"ip_location",@"ipLocation"]))} mutableCopy];
+    id aliases = DY778FansRead(object,@"lookupHandles");
+    if ([aliases isKindOfClass:NSArray.class] && [aliases count] <= 16) {
+        NSMutableArray *valid=[NSMutableArray array];
+        for (id value in aliases) if ([value isKindOfClass:NSString.class] && DY778FansASCIIHandle([value UTF8String],[value lengthOfBytesUsingEncoding:NSUTF8StringEncoding])) [valid addObject:value];
+        if (valid.count) person[@"lookupHandles"]=[valid copy];
+    }
     NSDictionary *keys = @{@"followers":@[@"followers",@"follower_count",@"followerCount"], @"following":@[@"following",@"following_count",@"followingCount"], @"likes":@[@"likes",@"total_favorited",@"totalFavorited"], @"works":@[@"works",@"aweme_count",@"awemeCount"]};
     for (NSString *key in keys) { NSNumber *value = DY778FansInteger(DY778FansFirst(object,keys[key])); if (value) person[key] = value; }
     return person;
@@ -106,6 +112,7 @@ BOOL DY778FansHandleMatches(id object, NSString *handle) {
     NSDictionary *person = DY778FansPerson(object);
     if (!person) return NO;
     if ([DY778FansString(person[@"handle"]) caseInsensitiveCompare:handle] == NSOrderedSame) return YES;
+    for (NSString *value in person[@"lookupHandles"]) if ([value caseInsensitiveCompare:handle] == NSOrderedSame) return YES;
     for (NSString *key in @[@"short_id", @"shortID", @"shortId", @"customID", @"unique_id", @"uniqueIDForShow", @"uniqueID"]) {
         NSString *value = DY778FansTrim(DY778FansString(DY778FansRead(object, key)));
         if (value.length && ![value isEqual:@"0"] && [value caseInsensitiveCompare:handle] == NSOrderedSame) return YES;
@@ -148,6 +155,9 @@ NSString *DY778FansPersonName(NSDictionary *person) {
 static NSDictionary *DY778FansClub(id raw) {
     if (!raw) return nil;
     NSNumber *level = DY778FansInteger(DY778FansRead(raw, @"level"));
+    NSNumber *membership = DY778FansInteger(DY778FansFirst(raw, @[@"user_fans_club_status", @"userFansClubStatus"]));
+    if (membership && membership.integerValue == 0) return nil;
+    if (DY778FansRead(raw,@"hasLevel") && ![DY778FansRead(raw,@"hasLevel") boolValue]) level=nil;
     NSString *anchor = DY778FansString(DY778FansFirst(raw, @[@"anchor_id", @"anchorId", @"anchorID"]));
     NSString *name = DY778FansString(DY778FansFirst(raw, @[@"club_name", @"clubName"]));
     if ((!DY778FansUID(anchor) && !name.length) || (level && level.integerValue > 1000)) return nil;
@@ -158,7 +168,132 @@ static NSDictionary *DY778FansClub(id raw) {
     if (status) club[@"status"] = status;
     return club;
 }
+NSDictionary *DY778FansLibraryRow(NSDictionary *entry, NSString *state, NSString *reason) {
+    return @{@"entry":entry ?: @{},@"id":DY778FansString(entry[@"id"]),@"state":state ?: @"unknown",@"clubState":@"unknown",@"light":@"unknown",@"memberState":@"unknown",@"reason":reason ?: @"",@"source":@""};
+}
+static id DY778FansPresent(id object, NSArray *keys, NSString *presence) {
+    id present = presence.length ? DY778FansRead(object,presence) : nil;
+    return present && ![present boolValue] ? nil : DY778FansFirst(object,keys);
+}
+static id DY778FansResponseData(id response) {
+    if ([response isKindOfClass:NSDictionary.class]) return DY778FansRead(response,@"data") ?: response;
+    id present = DY778FansRead(response,@"hasData_p");
+    return present ? ([present boolValue] ? DY778FansRead(response,@"data_p") : nil) : response;
+}
+static NSNumber *DY778FansBoolean(id value) {
+    if ([value isKindOfClass:NSNumber.class] && ([value doubleValue] == 0 || [value doubleValue] == 1)) return @([value boolValue]);
+    if ([value isKindOfClass:NSString.class]) {
+        if ([value isEqual:@"true"] || [value isEqual:@"1"]) return @YES;
+        if ([value isEqual:@"false"] || [value isEqual:@"0"]) return @NO;
+    }
+    return nil;
+}
+NSDictionary *DY778FansRelationRow(id response, NSDictionary *target, NSDictionary *entry, BOOL authenticated) {
+    NSMutableDictionary *row = [DY778FansLibraryRow(entry,@"unknown",@"") mutableCopy];
+    NSNumber *statusCode = DY778FansInteger(DY778FansFirst(response,@[@"status_code",@"statusCode"]));
+    if (statusCode.longLongValue) { row[@"reason"] = @"直播服务未返回有效资料。"; return row; }
+    id data = DY778FansResponseData(response);
+    if ([DY778FansFirst(data,@[@"is_cache",@"isCache"]) boolValue]) { row[@"reason"] = @"返回的是旧缓存，暂不确认当前关系。"; return row; }
+    id raw = DY778FansPresent(data,@[@"user_data",@"userData",@"user"],@"hasUserData");
+    if (!raw && DY778FansSamePerson(target,DY778FansPerson(data))) raw=data;
+    id profile = DY778FansPresent(data,@[@"user_profile",@"userProfile"],@"hasUserProfile");
+    id base = DY778FansPresent(profile,@[@"base_info",@"baseInfo"],@"hasBaseInfo");
+    BOOL rawMatches = raw && DY778FansSamePerson(target,DY778FansPerson(raw));
+    BOOL profileMatches = base && DY778FansSamePerson(target,DY778FansPerson(base));
+    if ((raw && !rawMatches) || (base && !profileMatches) || (!rawMatches && !profileMatches)) {
+        row[@"reason"] = @"未取得对应目标用户的资料。"; return row;
+    }
+    NSString *anchor = DY778FansString(entry[@"uid"]);
+    if (!DY778FansUID(anchor)) { row[@"reason"] = @"未确认主播标识。"; return row; }
+    BOOL roomBound = DY778FansUID(entry[@"roomID"]);
+    NSMutableArray *badges = [NSMutableArray array];
+    for (id user in @[rawMatches ? raw : NSNull.null,profileMatches ? profile : NSNull.null]) {
+        if (user == NSNull.null) continue;
+        id fans = DY778FansPresent(user,@[@"fans_club",@"fansClub"],@"hasFansClub");
+        id current = [fans isKindOfClass:NSDictionary.class] ? DY778FansRead(fans,@"data") : DY778FansPresent(fans,@[@"data_p"],@"hasData_p");
+        if (current) [badges addObject:@{@"raw":current,@"current":@YES}];
+        id preferred = DY778FansFirst(fans,@[@"prefer_data",@"preferData"]);
+        if ([preferred isKindOfClass:NSDictionary.class]) for (id value in [preferred allValues]) { if (badges.count >= 300) break; [badges addObject:@{@"raw":value,@"current":@NO}]; }
+        else if (DY778FansHas(preferred,@"enumerateKeysAndObjectsUsingBlock:","v","@")) {
+            void (^each)(int32_t,id,BOOL *) = ^(int32_t key,id value,BOOL *stop) { if (value) [badges addObject:@{@"raw":value,@"current":@NO}]; if (badges.count >= 300) *stop=YES; };
+            DY778FansCall(preferred,@"enumerateKeysAndObjectsUsingBlock:",@[each]);
+        }
+    }
+    BOOL sawNegative = NO, conflict = NO; NSNumber *chosenStatus = nil;
+    for (NSDictionary *candidate in badges) {
+        id badge = candidate[@"raw"];
+        NSString *owner = DY778FansString(DY778FansFirst(badge,@[@"anchor_id",@"anchorId",@"anchorID"]));
+        BOOL explicitOwner = DY778FansUID(owner), current = [candidate[@"current"] boolValue];
+        if ((explicitOwner && ![owner isEqual:anchor]) || (!explicitOwner && (!current || !roomBound))) continue;
+        NSNumber *level = DY778FansInteger(DY778FansRead(badge,@"level"));
+        NSNumber *status = DY778FansInteger(DY778FansFirst(badge,@[@"user_fans_club_status",@"userFansClubStatus"]));
+        if ((level && level.integerValue > 1000) || (status && status.integerValue > 2)) continue;
+        if (status && status.integerValue == 0 && level.integerValue > 0) { conflict = YES; continue; }
+        BOOL joined = (status && status.integerValue == 1) || (level.integerValue > 0 && (!status || status.integerValue == 2));
+        if (joined) {
+            BOOL replace = ![row[@"clubState"] isEqual:@"joined"] || level.integerValue > [row[@"clubLevel"] integerValue];
+            if (replace) {
+                row[@"clubState"] = @"joined"; if (level.integerValue > 0) row[@"clubLevel"] = level;
+                row[@"clubName"] = DY778FansString(DY778FansFirst(badge,@[@"club_name",@"clubName"])); chosenStatus = status;
+            } else if (status && chosenStatus && ![status isEqual:chosenStatus]) chosenStatus=nil;
+        } else if (status && status.integerValue == 0 && level && level.integerValue == 0 && authenticated) sawNegative=YES;
+    }
+    if ([row[@"clubState"] isEqual:@"joined"]) {
+
+        if (chosenStatus) row[@"light"] = chosenStatus.integerValue == 1 ? @"lit" : @"unlit";
+    } else if (sawNegative && !conflict) row[@"clubState"] = @"not_joined";
+    id subscription = rawMatches ? DY778FansPresent(raw,@[@"subscribe"],@"hasSubscribe") : nil;
+    NSString *memberOwner = DY778FansString(DY778FansFirst(subscription,@[@"anchor_id",@"anchorId",@"anchorID"]));
+    BOOL memberBound = DY778FansUID(memberOwner) ? [memberOwner isEqual:anchor] : roomBound;
+    NSNumber *member = DY778FansBoolean(DY778FansFirst(subscription,@[@"is_member",@"isMember"]));
+    if (memberBound && member && (member.boolValue || authenticated)) {
+        row[@"memberState"] = member.boolValue ? @"member" : @"not_member";
+        NSNumber *level = DY778FansInteger(DY778FansRead(subscription,@"level"));
+        if (member.boolValue && level && level.integerValue <= 1000) row[@"memberLevel"] = level;
+    }
+    BOOL confirmed = [row[@"clubState"] isEqual:@"joined"] || [row[@"memberState"] isEqual:@"member"];
+    BOOL absent = [row[@"clubState"] isEqual:@"not_joined"] && [row[@"memberState"] isEqual:@"not_member"];
+    row[@"state"] = confirmed ? @"confirmed" : absent ? @"absent" : @"unknown";
+    NSMutableArray *reasons = [NSMutableArray array];
+    if ([row[@"clubState"] isEqual:@"unknown"]) [reasons addObject:conflict ? @"灯牌字段不一致" : @"灯牌关系未确认"];
+    else if ([row[@"clubState"] isEqual:@"joined"] && [row[@"light"] isEqual:@"unknown"]) [reasons addObject:@"亮灭状态未返回"];
+    if ([row[@"memberState"] isEqual:@"unknown"]) [reasons addObject:!memberBound ? @"缺少可确认的主播房间上下文" : !authenticated && !member.boolValue ? @"登录状态未确认，空值不代表未加入" : @"专属会员关系未返回"];
+    row[@"reason"] = [reasons componentsJoinedByString:@"；"]; row[@"source"] = @"抖音原生直播资料";
+    return [row copy];
+}
+
+static NSDictionary *DY778FansDiamondBounds(id rawMinimum,id rawMaximum) {
+    NSNumber *minimum=DY778FansInteger(rawMinimum),*maximum=DY778FansInteger(rawMaximum);
+    if (minimum && maximum && maximum.longLongValue>minimum.longLongValue) return @{@"minimum":minimum,@"maximum":maximum};
+    if (minimum.longLongValue>0 && (!maximum || maximum.longLongValue==0)) return @{@"minimum":minimum};
+    if (!minimum && maximum.longLongValue>0) return @{@"maximum":maximum};
+    return @{};
+}
+static NSString *DY778FansDiamondNumber(NSNumber *number) {
+    NSMutableString *digits=[number.stringValue mutableCopy];
+    for (NSInteger index=(NSInteger)digits.length-3;index>0;index-=3) [digits insertString:@"," atIndex:(NSUInteger)index];
+    return [digits stringByAppendingString:@" 钻石"];
+}
+NSString *DY778FansDiamondRangeText(NSNumber *minimum,NSNumber *maximum) {
+    NSDictionary *bounds=DY778FansDiamondBounds(minimum,maximum);
+    if (!bounds.count) return @"等级钻石区间暂未返回\n非实际消费金额";
+
+    return [NSString stringWithFormat:@"等级钻石区间\n下限：%@\n上限：%@\n非实际消费金额",
+        bounds[@"minimum"] ? DY778FansDiamondNumber(bounds[@"minimum"]) : @"暂未返回",
+        bounds[@"maximum"] ? DY778FansDiamondNumber(bounds[@"maximum"]) : @"暂未返回"];
+}
+
 @implementation DY778FansResult
+- (void)mergeGradeFromResult:(DY778FansResult *)result {
+    NSNumber *level=DY778FansInteger(result.level);
+    if (!level || level.integerValue>1000 || !DY778FansSamePerson(self.person,result.person)) return;
+    BOOL same=[DY778FansInteger(self.level) isEqual:level];
+    NSNumber *newMinimum=DY778FansInteger(result.minimum),*newMaximum=DY778FansInteger(result.maximum);
+    NSNumber *minimum=newMinimum ?: (same ? DY778FansInteger(self.minimum) : nil),*maximum=newMaximum ?: (same ? DY778FansInteger(self.maximum) : nil);
+    if (minimum && maximum && maximum.longLongValue<=minimum.longLongValue) { minimum=newMinimum; maximum=newMaximum; }
+    NSDictionary *bounds=DY778FansDiamondBounds(minimum,maximum);
+    self.level=level; self.minimum=bounds[@"minimum"]; self.maximum=bounds[@"maximum"];
+}
 + (instancetype)fromUser:(id)user target:(NSDictionary *)target error:(NSError **)error {
     return [self fromUser:user target:target anchor:nil error:error];
 }
@@ -173,9 +308,8 @@ static NSDictionary *DY778FansClub(id raw) {
     if (DY778FansRead(user, @"hasPayGrade") && ![DY778FansRead(user, @"hasPayGrade") boolValue]) grade = nil;
     NSNumber *level = DY778FansInteger(DY778FansRead(grade, @"level"));
     if (level && level.integerValue <= 1000) result.level = level;
-    NSNumber *minimum = DY778FansInteger(DY778FansFirst(grade, @[@"this_grade_min_diamond", @"thisGradeMinDiamond"]));
-    NSNumber *maximum = DY778FansInteger(DY778FansFirst(grade, @[@"this_grade_max_diamond", @"thisGradeMaxDiamond"]));
-    if (result.level && minimum && maximum && maximum.longLongValue > minimum.longLongValue) { result.minimum = minimum; result.maximum = maximum; }
+    NSDictionary *bounds=DY778FansDiamondBounds(DY778FansFirst(grade,@[@"this_grade_min_diamond",@"thisGradeMinDiamond"]),DY778FansFirst(grade,@[@"this_grade_max_diamond",@"thisGradeMaxDiamond"]));
+    if (result.level) { result.minimum=bounds[@"minimum"]; result.maximum=bounds[@"maximum"]; }
     id fans = DY778FansFirst(user, @[@"fans_club", @"fansClub"]);
     if (DY778FansRead(user, @"hasFansClub") && ![DY778FansRead(user, @"hasFansClub") boolValue]) fans = nil;
     NSMutableArray *rawClubs = [NSMutableArray array];
@@ -205,24 +339,16 @@ static NSDictionary *DY778FansClub(id raw) {
         return order == NSOrderedSame ? [a[@"clubName"] compare:b[@"clubName"]] : order;
     }];
     result.source = @"抖音直播服务";
-    result.diagnostic = [NSString stringWithFormat:@"pay_grade=%@; fans_club=%@; current_badge=%@; preferred_map=%@; records=%lu; recognized=%lu", grade ? @"present" : @"absent", fans ? @"present" : @"absent", current ? @"present" : @"absent", preferred ? NSStringFromClass([preferred class]) : @"absent", (unsigned long)rawClubs.count, (unsigned long)result.clubs.count];
-    NSNumber *badgeLevel = DY778FansInteger(DY778FansRead(current, @"level"));
-    NSString *badgeName = DY778FansString(DY778FansFirst(current, @[@"club_name", @"clubName"]));
-    NSString *badgeAnchor = DY778FansString(DY778FansFirst(current, @[@"anchor_id", @"anchorId", @"anchorID"]));
-    NSNumber *badgeStatus = DY778FansInteger(DY778FansFirst(current, @[@"user_fans_club_status", @"userFansClubStatus"]));
-    result.diagnostic = [result.diagnostic stringByAppendingFormat:@"; badge_type=%@; badge_level=%@; badge_name=%@; badge_anchor=%@; badge_status=%@; preferred_entries=%lu",
-        current ? NSStringFromClass([current class]) : @"absent", badgeLevel ? badgeLevel.stringValue : @"absent",
-        badgeName.length ? @"present" : @"empty", DY778FansUID(badgeAnchor) ? @"present" : @"empty", badgeStatus ? badgeStatus.stringValue : @"absent",
-        (unsigned long)(rawClubs.count - (current ? 1 : 0))];
     result.notice = result.clubs.count ? @"已取得本次可查询的灯牌。" : @"暂未取得可确认的灯牌，不代表未加入。";
     return result;
 }
 + (instancetype)fromProfileResponse:(id)response target:(NSDictionary *)target anchor:(NSDictionary *)anchor error:(NSError **)error {
-    id data = DY778FansRead(response,@"data") ?: response;
-    id raw = DY778FansFirst(data,@[@"user_data",@"userData",@"user"]);
+    id data = DY778FansResponseData(response);
+    id raw = DY778FansPresent(data,@[@"user_data",@"userData",@"user"],@"hasUserData");
+    if (!raw && DY778FansSamePerson(target,DY778FansPerson(data))) raw=data;
     DY778FansResult *result = raw ? [self fromUser:raw target:target anchor:anchor error:nil] : nil;
-    id profile = DY778FansFirst(data,@[@"user_profile",@"userProfile"]);
-    id base = DY778FansFirst(profile,@[@"base_info",@"baseInfo"]) ?: profile;
+    id profile = DY778FansPresent(data,@[@"user_profile",@"userProfile"],@"hasUserProfile");
+    id base = DY778FansPresent(profile,@[@"base_info",@"baseInfo"],@"hasBaseInfo") ?: profile;
     NSDictionary *identity = DY778FansPerson(base);
     if (DY778FansSamePerson(target,identity)) {
         NSMutableDictionary *combined = [identity mutableCopy];
@@ -231,7 +357,7 @@ static NSDictionary *DY778FansClub(id raw) {
         DY778FansResult *card = [self fromUser:combined target:target anchor:anchor error:nil];
         if (!result) result = card;
         else {
-            if (!result.level && card.level) { result.level = card.level; result.minimum = card.minimum; result.maximum = card.maximum; }
+            if (!result.level || [result.level isEqual:card.level]) [result mergeGradeFromResult:card];
             NSMutableDictionary *clubs = [NSMutableDictionary dictionary];
             for (NSDictionary *club in [result.clubs arrayByAddingObjectsFromArray:card.clubs ?: @[]]) {
                 NSString *key = [club[@"anchorUID"] length] ? club[@"anchorUID"] : [@"name:" stringByAppendingString:club[@"clubName"]];
@@ -247,10 +373,24 @@ static NSDictionary *DY778FansClub(id raw) {
     NSMutableArray *lines = [NSMutableArray arrayWithObjects:DY778FansPersonName(self.person), [@"UID：" stringByAppendingString:DY778FansString(self.person[@"uid"])], nil];
     if ([self.person[@"handle"] length]) [lines addObject:[@"抖音号：" stringByAppendingString:self.person[@"handle"]]];
     [lines addObject:self.level ? [NSString stringWithFormat:@"消费等级：Lv.%@", self.level] : @"消费等级：未返回"];
-    if (self.minimum && self.maximum) [lines addObject:[NSString stringWithFormat:@"等级钻石区间：%@–%@（非实际消费金额）", self.minimum, self.maximum]];
+    if (self.level) [lines addObject:DY778FansDiamondRangeText(self.minimum,self.maximum)];
     for (NSDictionary *club in self.clubs) {
         NSString *name = [club[@"anchorName"] length] ? club[@"anchorName"] : [club[@"clubName"] length] ? club[@"clubName"] : club[@"anchorUID"];
         [lines addObject:[NSString stringWithFormat:@"%@ · 灯牌 %@", name, club[@"level"] ? [@"Lv." stringByAppendingString:[club[@"level"] stringValue]] : @"未返回"]];
+    }
+    NSArray *relations = [self.libraryRows sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a,NSDictionary *b) {
+        NSComparisonResult order = [@([b[@"clubLevel"] integerValue]) compare:@([a[@"clubLevel"] integerValue])];
+        return order == NSOrderedSame ? [DY778FansString(a[@"id"]) compare:DY778FansString(b[@"id"])] : order;
+    }];
+    for (NSDictionary *row in relations) {
+        if (![row[@"state"] isEqual:@"confirmed"]) continue;
+        NSMutableArray *details = [NSMutableArray arrayWithObject:DY778FansPersonName(row[@"entry"])];
+        if ([row[@"clubState"] isEqual:@"joined"]) {
+            [details addObject:row[@"clubLevel"] ? [NSString stringWithFormat:@"灯牌 Lv.%@",row[@"clubLevel"]] : @"已加入粉丝团"];
+            [details addObject:[row[@"light"] isEqual:@"lit"] ? @"已点亮" : [row[@"light"] isEqual:@"unlit"] ? @"未点亮" : @"亮灭未确认"];
+        }
+        if ([row[@"memberState"] isEqual:@"member"]) [details addObject:row[@"memberLevel"] ? [NSString stringWithFormat:@"专属会员 Lv.%@",row[@"memberLevel"]] : @"专属会员"];
+        [lines addObject:[details componentsJoinedByString:@" · "]];
     }
     if (self.notice.length) [lines addObject:self.notice];
 

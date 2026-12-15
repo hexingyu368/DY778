@@ -7,8 +7,12 @@ NSString *DY778FansImageURL(id object);
 NSDictionary *DY778FansPerson(id object);
 BOOL DY778FansSamePerson(NSDictionary *expected, NSDictionary *actual);
 NSString *DY778FansPersonName(NSDictionary *person);
+NSString *DY778FansDiamondRangeText(NSNumber *minimum, NSNumber *maximum);
 BOOL DY778FansHandleMatches(id object, NSString *handle);
 NSArray<NSDictionary *> *DY778FansSearchPeople(id response);
+
+NSDictionary *DY778FansLibraryRow(NSDictionary *entry, NSString *state, NSString *reason);
+NSDictionary *DY778FansRelationRow(id response, NSDictionary *target, NSDictionary *entry, BOOL authenticated);
 
 @interface DY778FansResult : NSObject
 @property(nonatomic, copy) NSDictionary *person;
@@ -20,9 +24,14 @@ NSArray<NSDictionary *> *DY778FansSearchPeople(id response);
 @property(nonatomic, strong) NSDate *date;
 @property(nonatomic, copy) NSString *notice;
 @property(nonatomic, copy) NSString *source;
-@property(nonatomic, copy) NSString *diagnostic;
+@property(nonatomic, copy) NSArray<NSDictionary *> *libraryRows;
+@property(nonatomic) NSUInteger libraryTotal;
+@property(nonatomic) NSUInteger libraryCompleted;
+@property(nonatomic) NSUInteger libraryUnknown;
+@property(nonatomic) BOOL libraryComplete;
 + (instancetype)fromUser:(id)user target:(NSDictionary *)target error:(NSError **)error;
 + (instancetype)fromUser:(id)user target:(NSDictionary *)target anchor:(NSDictionary *)anchor error:(NSError **)error;
 + (instancetype)fromProfileResponse:(id)response target:(NSDictionary *)target anchor:(NSDictionary *)anchor error:(NSError **)error;
+- (void)mergeGradeFromResult:(DY778FansResult *)result;
 - (NSString *)shareText;
 @end

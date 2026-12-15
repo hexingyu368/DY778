@@ -109,7 +109,7 @@ static NSString *DY778RadarChangeText(NSArray *changes) {
     } else [fields addObject:@{@"title": @"数值变化", @"value": DY778RadarChangeText(self.record[@"changes"])}];
     self.fields = fields;
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return self.account.length && [self.account isEqual:DY778RadarStore.shared.accountID] ? 2 : 0; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 0 ? self.fields.count : self.record[@"video"] ? 2 : 1; }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section != 1) return @"点击任意字段复制其内容。";

@@ -39,14 +39,17 @@ static inline int DY778FeedHasPrice(const char *text) {
     }
     return 0;
 }
+static inline int DY778FeedReviewContext(const char *text) {
+    const char *context[] = {"测评", "评测", "实测", "探店", "真实体验", "避雷", "踩雷", "吐槽", "不推荐", "别买", "不要买", "别囤",
+        "骗局", "诈骗", "虚假", "维权", "投诉", "套路", "科普", "自制", "做法", "教程", "记录", "值不值", "能买吗", "不是广告", "非广", "无广",
+        "刷到", "文案", "是不是", "真假", "真相", "有人说", "有人问", "朋友说", "朋友发", "网友说", "据说", "新闻", "曝光", "讨论", "解析", "模仿", "我买", "我吃", "我点", "我花", "自费", "听说", "求推荐", "求助", "好喝吗", "值得吗", "价格对比"};
+    return DY778FeedTermCount(text,context,sizeof(context)/sizeof(*context)) > 0;
+}
 static inline int DY778FeedPromotionReason(const char *text, int official, int commerce, int protectedPost) {
     if (protectedPost) return DY778FeedKeep;
     if (official) return DY778FeedOfficialAd;
     if (!text || strlen(text) > 12288) return DY778FeedKeep;
-    const char *context[] = {"测评", "评测", "实测", "探店", "真实体验", "避雷", "踩雷", "吐槽", "不推荐", "别买", "不要买", "别囤",
-        "骗局", "诈骗", "虚假", "维权", "投诉", "套路", "科普", "自制", "做法", "教程", "记录", "值不值", "能买吗", "不是广告", "非广", "无广",
-        "刷到", "文案", "是不是", "真假", "真相", "有人说", "有人问", "朋友说", "朋友发", "网友说", "据说", "新闻", "曝光", "讨论", "解析", "模仿", "我买", "我吃", "我点", "我花", "自费", "听说", "求推荐", "求助", "好喝吗", "值得吗", "价格对比"};
-    if (DY778FeedTermCount(text,context,sizeof(context)/sizeof(*context))) return DY778FeedKeep;
+    if (DY778FeedReviewContext(text)) return DY778FeedKeep;
     const char *cta[] = {"赶紧囤", "赶快囤", "抓紧囤", "快去囤", "赶紧买", "赶快买", "抓紧买", "快去买",
         "赶紧抢", "赶快抢", "抓紧抢", "快去抢", "快来抢", "限时抢", "赶紧冲", "赶紧领", "快去领",
         "点击下方", "下方链接", "团购链接", "点左下角", "点击左下角", "橱窗下单", "小黄车下单", "现在下单", "马上下单", "领券下单"};
@@ -60,6 +63,22 @@ static inline int DY778FeedPromotionReason(const char *text, int official, int c
     const char *scarcity[] = {"限时", "限量", "错过就没", "抢完", "售完", "恢复原价"};
     if (details >= 2 && (DY778FeedTermCount(text,bundle,sizeof(bundle)/sizeof(*bundle)) ||
         DY778FeedTermCount(text,scarcity,sizeof(scarcity)/sizeof(*scarcity)))) return DY778FeedPromotion;
+    return DY778FeedKeep;
+}
+static inline int DY778FeedMerchantPromotionReason(const char *text, int commerce, int merchant,
+                                                  int liveCommerce, int ownBrand, int protectedPost) {
+    int reason = DY778FeedPromotionReason(text,0,commerce,protectedPost);
+    if (reason || protectedPost || !text || strlen(text) > 12288 || DY778FeedReviewContext(text)) return reason;
+    if (!commerce && !merchant && !liveCommerce) return DY778FeedKeep;
+    const char *products[] = {"鸡爪", "凤爪", "零食", "罐头", "饮料", "奶茶", "咖啡", "汉堡", "面包",
+        "外套", "羽绒", "卫衣", "毛衣", "针织", "衬衫", "裤子", "裙子", "拉链", "叠穿", "面料",
+        "护肤", "面霜", "精华液", "口红", "洗发", "洗衣", "手机壳", "耳机", "家电"};
+    if (!DY778FeedTermCount(text,products,sizeof(products)/sizeof(*products))) return DY778FeedKeep;
+    const char *showcase[] = {"免费试吃", "免费试用", "新品", "上新", "新款", "同款", "怎么能少", "必备",
+        "显瘦", "百搭", "叠穿氛围感", "上身效果", "质感拉满", "做了什么改动", "配方升级", "全新升级",
+        "口味升级", "真材实料", "开袋即食", "源头工厂", "工厂直发", "现货", "包邮", "直播间见", "直播间有", "橱窗"};
+    if (DY778FeedTermCount(text,showcase,sizeof(showcase)/sizeof(*showcase)) ||
+        (merchant && ownBrand)) return DY778FeedPromotion;
     return DY778FeedKeep;
 }
 static inline int DY778FeedCanSkip(int enabled, int recommended, int visible, int interacting, int hasNext, int revisiting, unsigned recentSkips) {

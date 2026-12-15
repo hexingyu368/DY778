@@ -4,7 +4,7 @@
 #import <math.h>
 #import <stdlib.h>
 #import <string.h>
-NSString *const DY778RadarVersion = @"1.0-3";
+NSString *const DY778RadarVersion = @"1.1-7";
 NSString *const DY778RadarName = @"特别关注";
 NSNotificationName const DY778RadarStoreChanged = @"DY778Radar.StoreChanged";
 NSNotificationName const DY778RadarThemeChanged = @"DY778Radar.ThemeChanged";

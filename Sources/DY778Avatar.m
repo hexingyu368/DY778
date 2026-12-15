@@ -1,5 +1,6 @@
 #import "DY778Avatar.h"
 #import "DY778Core.h"
+#import "DY778AccountScope.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <ImageIO/ImageIO.h>
 
@@ -49,18 +50,20 @@ static id DY778ContactDatabase(void) {
     return manager;
 }
 static id DY778LocalUser(NSString *account, NSString *uid) {
+    NSUInteger generation = DY778AccountScopeGeneration();
     id database = DY778ContactDatabase();
     NSString *owner = DY778Identifier(DY778Read(database, @"currentDataBaseUid"));
-    if (!database || (owner.length && ![owner isEqual:account]) || ![account isEqual:DY778CurrentAccountID()]) return nil;
+    if (!database || !owner.length || ![owner isEqual:account] || !DY778AccountScopeMatches(account,generation)) return nil;
     SEL selector = NSSelectorFromString(@"userWithId:readScene:");
     NSMethodSignature *signature = [database methodSignatureForSelector:selector];
     if (!signature || signature.numberOfArguments != 4 || signature.methodReturnType[0] != '@' || [signature getArgumentTypeAtIndex:2][0] != '@' || !strchr("qQ", [signature getArgumentTypeAtIndex:3][0])) return nil;
     id user = nil;
     @try { user = ((id (*)(id, SEL, id, long long))objc_msgSend)(database, selector, uid, 0); }
     @catch (__unused NSException *exception) {}
+    if (![owner isEqual:DY778Identifier(DY778Read(database, @"currentDataBaseUid"))] || !DY778AccountScopeMatches(account,generation)) return nil;
     NSDictionary *primary = DY778ProfileFromUser(user);
     if (![uid isEqual:account] || ([primary[@"uid"] isEqual:uid] && [primary[@"avatar"] length])) return user;
-    if (![account isEqual:DY778CurrentAccountID()]) return nil;
+    if (!DY778AccountScopeMatches(account,generation)) return nil;
     selector = NSSelectorFromString(@"userWithId:readScene:readUserOnlyFromIMDB:");
     signature = [database methodSignatureForSelector:selector];
     if (!signature || signature.numberOfArguments != 5 || signature.methodReturnType[0] != '@' ||
@@ -68,15 +71,18 @@ static id DY778LocalUser(NSString *account, NSString *uid) {
         !strchr("Bc", [signature getArgumentTypeAtIndex:4][0])) return user;
     @try {
         id stored = ((id (*)(id, SEL, id, long long, BOOL))objc_msgSend)(database, selector, uid, 0, YES);
+        if (![owner isEqual:DY778Identifier(DY778Read(database, @"currentDataBaseUid"))] || !DY778AccountScopeMatches(account,generation)) return nil;
         NSDictionary *profile = DY778ProfileFromUser(stored);
         if ([profile[@"uid"] isEqual:account] && [profile[@"avatar"] length]) return stored;
     } @catch (__unused NSException *exception) {}
-    return user;
+    return DY778AccountScopeMatches(account,generation) ? user : nil;
 }
 void DY778GetLocalUserProfile(NSString *account, NSString *uid, void (^completion)(NSDictionary *)) {
     if (!completion) return;
     if (!account.length || !uid.length) { dispatch_async(dispatch_get_main_queue(), ^{ completion(@{}); }); return; }
+    NSUInteger generation = DY778AccountScopeGeneration();
     dispatch_async(DY778ProfileQueue(), ^{
+        if (!DY778AccountScopeMatches(account,generation)) { dispatch_async(dispatch_get_main_queue(), ^{ completion(@{}); }); return; }
         static NSMutableDictionary *cache; static NSMutableDictionary *fetchedAt;
         if (!cache) { cache = [NSMutableDictionary dictionary]; fetchedAt = [NSMutableDictionary dictionary]; }
         NSString *key = [@[account, uid] componentsJoinedByString:@"/"];
@@ -87,17 +93,19 @@ void DY778GetLocalUserProfile(NSString *account, NSString *uid, void (^completio
             cache[key] = profile ?: @{}; fetchedAt[key] = @(now);
         }
         NSDictionary *resolved = profile ?: @{};
-        dispatch_async(dispatch_get_main_queue(), ^{ completion([account isEqual:DY778CurrentAccountID()] ? resolved : @{}); });
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(DY778AccountScopeMatches(account,generation) ? resolved : @{}); });
     });
 }
 void DY778GetCurrentAccountProfile(void (^completion)(NSDictionary *)) {
     if (!completion) return;
     if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ DY778GetCurrentAccountProfile(completion); }); return; }
     NSString *account = DY778CurrentAccountID();
+    NSUInteger generation = DY778AccountScopeGeneration();
     id service = DY778AvatarCall(NSClassFromString(@"AWEUserService"), @"sharedService", nil, NO);
     NSDictionary *current = DY778ProfileFromUser(DY778Read(service, @"currentLoginUser"));
     if (!account.length || ![current[@"uid"] isEqual:account]) current = @{};
     dispatch_async(DY778ProfileQueue(), ^{
+        if (!DY778AccountScopeMatches(account,generation)) { dispatch_async(dispatch_get_main_queue(), ^{ completion(@{}); }); return; }
         static NSMutableDictionary *cache; static NSMutableDictionary *fetchedAt; if (!cache) { cache = [NSMutableDictionary dictionary]; fetchedAt = [NSMutableDictionary dictionary]; }
         NSDictionary *profile = cache[account ?: @""];
         NSTimeInterval age = NSDate.date.timeIntervalSince1970 - [fetchedAt[account ?: @""] doubleValue];
@@ -115,7 +123,7 @@ void DY778GetCurrentAccountProfile(void (^completion)(NSDictionary *)) {
             if (![found[@"avatarURLs"] count] && [profile[@"uid"] isEqual:account]) found[@"avatarURLs"] = profile[@"avatarURLs"] ?: @[];
             found[@"uid"] = account ?: @""; profile = [found copy]; if (account.length) { cache[account] = profile; fetchedAt[account] = @(NSDate.date.timeIntervalSince1970); }
         }
-        dispatch_async(dispatch_get_main_queue(), ^{ completion([(account ?: @"") isEqual:(DY778CurrentAccountID() ?: @"")] ? profile : @{}); });
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(DY778AccountScopeMatches(account,generation) ? profile : @{}); });
     });
 }
 static NSString *DY778AvatarDigest(NSString *url) {

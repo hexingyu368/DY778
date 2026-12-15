@@ -232,11 +232,57 @@ Runtime signature resource notices (resource retained; integration modified for 
 Copyright AngelToms
 SPDX-License-Identifier: Apache-2.0
 
-sm3.js and utils.js were recovered from base.apk.1 assets.
+sm3.js and utils.js include material derived from application assets.
 Upstream: https://github.com/ylcangel/douyin_sign (a_bogus directory).
-The APK's versions are retained as build inputs; no application server code is copied.
-Changes in src/vendor/abogus.js: script globals localized to each function call,
-explicit User-Agent input, no eval, debug logging disabled.
-APK SHA-256: 09fb98edbfef8852a8b01c24f6b2931ecb90827c31aa509cd7bbc4c5016df19d
+The bundled implementation is adapted for local use and embeds through JavaScriptCore.
 
 Embedded in the iOS plugin through JavaScriptCore; original algorithm unchanged.
+
+DY778SymbolRebind.h
+Copyright (c) 2013, Facebook, Inc.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+* Redistributions of source code must retain the above copyright notice,
+  this list of conditions and the following disclaimer.
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+* Neither the name Facebook nor the names of its contributors may be used to
+  endorse or promote products derived from this software without permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES ARE DISCLAIMED. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DAMAGES ARISING FROM USE.
+
+DY778SymbolRebind.m
+Copyright (c) 2013, Facebook, Inc.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the conditions in fishhook.h are met.
+
+DY778NowPlaying
+Behavior reviewed against DYYY-main, Copyright (c) 2024 huami, MIT License.
+This module independently gates system metadata writes and refreshes current
+host metadata when re-enabled. It leaves playback state and remote commands
+to the host and system.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

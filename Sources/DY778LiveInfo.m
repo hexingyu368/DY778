@@ -1,5 +1,7 @@
 #import "DY778LiveInfo.h"
+#import "DY778LiveAppearanceModel.h"
 #import <QuartzCore/QuartzCore.h>
+#include <string.h>
 
 BOOL DY778LiveRoomAPIAvailable(Class cls) {
     Method initialize = class_getInstanceMethod(cls, @selector(initWithRoomID:));
@@ -7,8 +9,8 @@ BOOL DY778LiveRoomAPIAvailable(Class cls) {
     if (!initialize || !fetch) return NO;
     NSMethodSignature *a = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(initialize)];
     NSMethodSignature *b = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(fetch)];
-    return a.numberOfArguments == 3 && a.methodReturnType[0] == '@' && [a getArgumentTypeAtIndex:2][0] == '@' &&
-        b.numberOfArguments == 4 && b.methodReturnType[0] == 'v' && [b getArgumentTypeAtIndex:2][0] == '@' &&
+    return a.numberOfArguments == 3 && !strcmp(a.methodReturnType, "@") && !strcmp([a getArgumentTypeAtIndex:2], "@") &&
+        b.numberOfArguments == 4 && !strcmp(b.methodReturnType, "v") && !strcmp([b getArgumentTypeAtIndex:2], "@") &&
         !strcmp([b getArgumentTypeAtIndex:3], "@?");
 }
 
@@ -48,6 +50,7 @@ NSString *DY778LiveElapsedText(double start) {
 @implementation DY778LiveCapsule
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self=[super initWithFrame:frame])) {
+        _appearanceScale=1;
         self.userInteractionEnabled=NO; self.backgroundColor=[UIColor.blackColor colorWithAlphaComponent:.64];
         self.layer.cornerRadius=14; self.layer.cornerCurve=kCACornerCurveContinuous;
         _label=[UILabel new]; _label.textColor=UIColor.whiteColor; _label.font=[UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightSemibold];
@@ -59,6 +62,25 @@ NSString *DY778LiveElapsedText(double start) {
         [self addSubview:_symbol]; [self addSubview:_label]; self.isAccessibilityElement=YES;
     } return self;
 }
+- (void)setAppearanceScale:(CGFloat)appearanceScale {
+    CGFloat scale=DY778LiveAppearanceClampScale(appearanceScale);
+    if (_appearanceScale==scale) return;
+    CGFloat previous=_appearanceScale > 0 ? _appearanceScale : 1;
+    _appearanceScale=scale;
+    self.label.font=[self.label.font fontWithSize:self.compact ? 9 : self.label.font.pointSize*scale/previous];
+    self.symbol.image=[UIImage systemImageNamed:self.clock ? @"clock" : @"person.2.fill" withConfiguration:
+        [UIImageSymbolConfiguration configurationWithPointSize:11*scale weight:UIImageSymbolWeightSemibold]];
+    [self invalidateIntrinsicContentSize]; [self setNeedsLayout];
+}
+- (void)setCompact:(BOOL)compact {
+    if (_compact==compact) return;
+    _compact=compact;
+    self.label.font=[UIFont monospacedDigitSystemFontOfSize:compact ? 9 : 12*self.appearanceScale weight:UIFontWeightSemibold];
+    self.label.minimumScaleFactor=compact ? .65 : .8;
+    self.symbol.hidden=compact;
+    self.backgroundColor=[UIColor.blackColor colorWithAlphaComponent:compact ? .38 : .64];
+    [self invalidateIntrinsicContentSize]; [self setNeedsLayout];
+}
 - (void)setViewerCountString:(NSString *)text {
     if ([self.label.text isEqualToString:text]) return;
     self.label.text=text;
@@ -69,7 +91,7 @@ NSString *DY778LiveElapsedText(double start) {
     if (!self.clock) {
         self.clock=YES;
         self.symbol.image=[UIImage systemImageNamed:@"clock" withConfiguration:
-            [UIImageSymbolConfiguration configurationWithPointSize:11 weight:UIImageSymbolWeightSemibold]];
+            [UIImageSymbolConfiguration configurationWithPointSize:11*self.appearanceScale weight:UIImageSymbolWeightSemibold]];
     }
     if ([self.label.text isEqualToString:text]) return;
     self.label.text=text;
@@ -77,13 +99,22 @@ NSString *DY778LiveElapsedText(double start) {
     [self invalidateIntrinsicContentSize]; [self setNeedsLayout];
 }
 - (CGSize)intrinsicContentSize {
-    CGSize size=[self.label sizeThatFits:CGSizeMake(260,20)];
-    return CGSizeMake(MIN(294,MAX(18,ceil(size.width))+34),28);
+    CGFloat scale=self.appearanceScale;
+    CGSize size=[self.label sizeThatFits:CGSizeMake(260*scale,20*scale)];
+    if (self.compact) return CGSizeMake(MAX(24,ceil(size.width)+8),15);
+    DY778LiveAppearanceSize measured=DY778LiveAppearanceCapsuleSize(size.width,scale);
+    return CGSizeMake(measured.width,measured.height);
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
-    self.symbol.frame=CGRectMake(8,(self.bounds.size.height-12)/2,12,12);
-    self.label.frame=CGRectMake(24,1,MAX(1,self.bounds.size.width-34),self.bounds.size.height-2);
+    if (self.compact) {
+        self.label.frame=CGRectInset(self.bounds,4,1);
+        self.layer.cornerRadius=self.bounds.size.height/2;
+        return;
+    }
+    CGFloat scale=self.appearanceScale;
+    self.symbol.frame=CGRectMake(8*scale,(self.bounds.size.height-12*scale)/2,12*scale,12*scale);
+    self.label.frame=CGRectMake(24*scale,scale,MAX(scale,self.bounds.size.width-34*scale),self.bounds.size.height-2*scale);
     self.layer.cornerRadius=self.bounds.size.height/2;
 }
 @end

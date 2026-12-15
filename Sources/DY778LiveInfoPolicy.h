@@ -3,6 +3,23 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdbool.h>
+#include <string.h>
+static inline bool DY778LivePreviewGeometrySettled(double dx, double dy, double dw, double dh) {
+    return isfinite(dx) && isfinite(dy) && isfinite(dw) && isfinite(dh) &&
+        fabs(dx) <= .5 && fabs(dy) <= .5 && fabs(dw) <= .5 && fabs(dh) <= .5;
+}
+static inline bool DY778LivePreviewDataReady(bool showCount, bool hasCount, bool showDuration, bool hasDuration) {
+    return (showCount && hasCount) || (showDuration && hasDuration);
+}
+static inline bool DY778LivePreviewCompactHost(double width, double height) {
+    return isfinite(width) && isfinite(height) && width >= 48 && width <= 120 && height >= 40 && height <= 160;
+}
+static inline double DY778LivePreviewPositionOffset(double available, double content, bool saved, double stored, double fallback) {
+    if (!isfinite(available) || !isfinite(content) || available < content || content <= 0) return 0;
+    double fraction = saved && isfinite(stored) ? stored : fallback;
+    if (!isfinite(fraction)) fraction = .5;
+    return fmax(0, available - content) * fmin(1, fmax(0, fraction));
+}
 static inline void DY778LiveViewerCountLabel(char *buffer, size_t size, long long count, bool compact) {
     if (count < 0) count = 0;
     if (!compact || count < 10000) { snprintf(buffer,size,"%lld",count); return; }

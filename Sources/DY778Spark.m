@@ -730,7 +730,7 @@ static UITableViewCell *DY778SparkCell(NSString *title, NSString *subtitle, BOOL
             if (![self validAccount]) return;
             if (self.conversation.length) {
                 DY778SparkSave(self.account, self.conversation, nil); DY778SparkRefreshViews(); [self refresh];
-                DY778Toast(@"已恢复此聊天的火花显示");
+                DY778SuccessToast(@"已恢复此聊天的火花显示");
             } else { DY778RestoreSparkForAccount(self.account); [self refresh]; }
         }); return;
     }
@@ -832,5 +832,5 @@ void DY778RestoreSparkForAccount(NSString *account) {
     NSMutableDictionary *all = [DY778SparkAllSettings() mutableCopy];
     [all removeObjectForKey:account]; DY778Set(DY778SparkSettingsKey, all);
     DY778SparkRefreshViews();
-    DY778Toast(@"已恢复当前账号的火花显示");
+    DY778SuccessToast(@"已恢复当前账号的火花显示");
 }

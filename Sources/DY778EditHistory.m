@@ -1,4 +1,5 @@
 #import "DY778EditHistory.h"
+#import "DY778AccountScope.h"
 #import "DY778EditContent.h"
 #import "DY778ArchiveStorage.h"
 #import "DY778EditPolicy.h"
@@ -225,7 +226,7 @@ static void DY778EditNotify(void) {
         if (ok) ok = sqlite3_exec(self.database, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
         if (!ok) sqlite3_exec(self.database, "ROLLBACK", NULL, NULL, NULL);
         if (ok) for (DY778EditBinding *binding in self.bindings.allObjects) if ([keys containsObject:binding.record[@"key"]]) binding.record = nil;
-        DY778EditNotify(); dispatch_async(dispatch_get_main_queue(), ^{ DY778Toast(ok ? @"编辑历史已删除" : @"删除失败，请重试"); });
+        DY778EditNotify(); dispatch_async(dispatch_get_main_queue(), ^{ if (ok) DY778SuccessToast(@"编辑历史已删除"); else DY778Toast(@"删除失败，请重试"); });
     });
 }
 - (void)maintenance {
@@ -252,13 +253,18 @@ void DY778ObserveEditedMessage(id message, NSDictionary *content, NSDictionary *
     NSDictionary *snapshot = DY778EditImmutable(content), *info = [editInfo copy];
     DY778EditStore *store = [DY778EditStore shared];
     NSTimeInterval observedAt = NSDate.date.timeIntervalSince1970;
-    NSString *account = ((DY778EditBinding *)objc_getAssociatedObject(message, &kDY778EditState)).identity[@"account"];
+    NSUInteger accountGeneration = 0; NSString *currentAccount = DY778AccountScopeCaptureKnownID(&accountGeneration);
+    NSString *account = ((DY778EditBinding *)objc_getAssociatedObject(message, &kDY778EditState)).identity[@"account"] ?: currentAccount;
     BOOL recalled = DY778MessageWasRecalled(message);
-    dispatch_async(store.queue, ^{ @autoreleasepool { [store observe:message content:snapshot info:info observedAt:observedAt account:account recalled:recalled]; } });
+    dispatch_async(store.queue, ^{ @autoreleasepool {
+        if (DY778AccountScopeMatches(account,accountGeneration)) [store observe:message content:snapshot info:info observedAt:observedAt account:account recalled:recalled];
+    } });
 }
 void DY778ObserveEditContext(id viewModel) {
     if (!viewModel || !DY778EditCaptureEnabled()) return;
+    NSString *account = DY778CurrentAccountID(); NSUInteger accountGeneration = DY778AccountScopeGeneration();
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (!DY778AccountScopeMatches(account,accountGeneration)) return;
         id message = DY778Read(viewModel, @"iesMessage"); if (!message) return;
         id presentation = DY778Read(viewModel, @"message");
         NSDictionary *sender = DY778ProfileFromUser(DY778Read(presentation, @"fromUser"));
@@ -281,6 +287,7 @@ NSDictionary *DY778EditRecordForMessage(id message) {
     NSDictionary *record = binding.record;
     return [record[@"account"] isEqual:DY778CurrentAccountID()] && DY778EditAllowed(record[@"account"], record[@"conversation"]) && [record[@"changes"] unsignedIntegerValue] ? record : nil;
 }
+void DY778EditWithBackupRead(void (^action)(void)) { if(action) dispatch_sync([DY778EditStore shared].queue,action); }
 void DY778ClearEditHistory(void) { [[DY778EditStore shared] remove:DY778CurrentAccountID() conversation:nil key:nil]; }
 void DY778EditHistoryMaintenance(void) { DY778EditStore *store = [DY778EditStore shared]; dispatch_async(store.queue, ^{ [store maintenance]; }); }
 NSString *DY778EditHistoryStatus(void) { return [DY778EditStore shared].status; }
@@ -330,7 +337,7 @@ static NSString *DY778EditVersionText(NSDictionary *version) { return [version[@
     }
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"trash"] style:UIBarButtonItemStylePlain target:self action:@selector(deleteCurrent)];
     self.refreshControl = [UIRefreshControl new]; [self.refreshControl addTarget:self action:@selector(reload) forControlEvents:UIControlEventValueChanged];
-    for (NSNotificationName name in @[DY778EditHistoryChangedNotification, UIApplicationDidBecomeActiveNotification]) [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reload) name:name object:nil];
+    for (NSNotificationName name in @[DY778EditHistoryChangedNotification, UIApplicationDidBecomeActiveNotification, DY778AccountScopeChangedNotification]) [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reload) name:name object:nil];
 }
 - (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; DY778StyleController(self); [self reload]; }
 - (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
@@ -454,7 +461,7 @@ static NSString *DY778EditVersionText(NSDictionary *version) { return [version[@
     NSDictionary *version = self.filtered[path.row];
     return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil actionProvider:^UIMenu *(NSArray *suggested) {
         return [UIMenu menuWithTitle:@"" children:@[[UIAction actionWithTitle:@"复制这个版本" image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil handler:^(__unused UIAction *action) {
-            if (![self.account isEqual:DY778CurrentAccountID()]) return; UIPasteboard.generalPasteboard.string = DY778EditVersionText(version); DY778Toast(@"已复制");
+            if (![self.account isEqual:DY778CurrentAccountID()]) return; UIPasteboard.generalPasteboard.string = DY778EditVersionText(version); DY778SuccessToast(@"已复制");
         }]]];
     }];
 }

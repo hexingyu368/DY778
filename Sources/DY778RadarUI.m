@@ -1,5 +1,6 @@
 #import "DY778Core.h"
 #import "DY778RadarUI.h"
+#import "DY778AccountScope.h"
 #import "DY778RadarNetwork.h"
 #import <objc/message.h>
 UIWindow *DY778RadarActiveWindow(void) {
@@ -159,12 +160,16 @@ void DY778RadarOpenVideo(UIViewController *presenter, NSString *videoID) {
     self.clearsSelectionOnViewWillAppear = NO;
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(updateTheme) name:DY778RadarThemeChanged object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(updateTheme) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(accountScopeChanged) name:DY778AccountScopeChangedNotification object:nil];
     [self updateTheme];
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated]; [DY778RadarMonitor.shared synchronizeAccount];
     [self updateTheme]; [self applyNavigation:animated]; [self refresh];
     if (self.restoresOffset) [self restoreTableOffset:self.savedOffset];
+}
+- (void)accountScopeChanged {
+    [DY778RadarMonitor.shared synchronizeAccount]; [self refresh];
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated]; self.hasAppeared = YES; [self applyNavigation:NO];
@@ -223,7 +228,7 @@ void DY778RadarOpenVideo(UIViewController *presenter, NSString *videoID) {
 }
 - (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
 @end
-void DY778RadarOpenSettings(void) {
+void DY778RadarOpenSettings(UIViewController *source) {
     [DY778RadarMonitor.shared synchronizeAccount];
-    DY778PresentController(DY778TopController(), [DY778RadarSettingsController new]);
+    DY778PresentController(source, [DY778RadarSettingsController new]);
 }

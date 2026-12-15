@@ -8,9 +8,12 @@ static atomic_bool DY778StopAtEnd, DY778LongPressEnabled;
 static _Atomic(double) DY778LongPressRate = 2;
 static NSMutableSet<NSString *> *DY778PlaybackInstalled;
 static NSHashTable *DY778PressOwners;
-static char DY778PressStateKey, DY778EndTokenKey, DY778SpeedBindingKey, DY778SpeedGestureKey;
+static char DY778PressStateKey, DY778EndTokenKey, DY778EndHiddenKey, DY778SpeedBindingKey, DY778SpeedGestureKey;
 static _Thread_local DY778PlaybackFrame *DY778PlaybackStack;
 static _Thread_local DY778PlaybackFrame *DY778ReplayStack;
+static _Thread_local DY778PlaybackFrame *DY778EndStack;
+static atomic_ulong DY778EndEpoch;
+static void DY778RestoreBottomSpeedHint(id state);
 
 @interface DY778PressState : NSObject
 @property(nonatomic) DY778PressSession session;
@@ -29,11 +32,16 @@ static _Thread_local DY778PlaybackFrame *DY778ReplayStack;
 @property(nonatomic, weak) UIWindow *window;
 @property(nonatomic, weak) UIGestureRecognizer *gesture;
 @property(nonatomic, weak) UIView *speedView;
+@property(nonatomic) BOOL speedViewWasHidden, speedViewHiddenByUs;
 @property(nonatomic, strong) UILabel *fallbackHint;
 @property(nonatomic, copy) NSString *toastToken;
 @end
 @implementation DY778PressState
-- (void)dealloc { DY778DismissSpeedToast(_toastToken); [_fallbackHint removeFromSuperview]; }
+- (void)dealloc {
+    DY778DismissSpeedToast(_toastToken);
+    [_fallbackHint removeFromSuperview];
+    DY778RestoreBottomSpeedHint(self);
+}
 @end
 @interface DY778SpeedBinding : NSObject
 @property(nonatomic, weak) DY778PressState *state;
@@ -42,6 +50,11 @@ static _Thread_local DY778PlaybackFrame *DY778ReplayStack;
 @interface DY778PlaybackEndState : NSObject
 @property(nonatomic, weak) id model;
 @property(nonatomic, weak) id player;
+@property(nonatomic) unsigned long epoch;
+@property(atomic) BOOL cancelled;
+@property(nonatomic, weak) id pausedOwner;
+@property(nonatomic) BOOL ownsUserPause;
+@property(nonatomic) BOOL ownsClickPause;
 @end
 @implementation DY778PlaybackEndState @end
 
@@ -189,8 +202,32 @@ static NSString *DY778PressHint(DY778PressState *state) {
     if (state.lock.locked) return state.armed ? @"松手恢复原倍速" : @"移动到此处恢复原倍速";
     return [NSString stringWithFormat:state.armed ? @"松手固定 %g 倍速" : @"移动到此处固定 %g 倍速", state.pressRate];
 }
+static void DY778RestoreBottomSpeedHint(id object) {
+    DY778PressState *state = object;
+    UIView *view = state.speedView;
+    if (view && state.speedViewHiddenByUs && view.hidden) view.hidden = state.speedViewWasHidden;
+    state.speedViewHiddenByUs = NO;
+}
+static void DY778HideBottomSpeedHint(UIView *view, DY778PressState *state) {
+    if (state.speedView != view) {
+        DY778RestoreBottomSpeedHint(state);
+        state.speedView = view;
+        state.speedViewWasHidden = view.hidden;
+        state.speedViewHiddenByUs = NO;
+    }
+
+    if (!view.hidden) {
+        view.hidden = YES;
+        state.speedViewHiddenByUs = YES;
+    }
+}
 static void DY778CorrectSpeedHint(UIView *view, DY778PressState *state) {
     if (!DY778SpeedStateCurrent(state) || !state.accepted || !state.session.active || state.settling) return;
+    if (DY778Bool(@"playback.homeFullscreen")) {
+        DY778HideBottomSpeedHint(view, state);
+        return;
+    }
+    DY778RestoreBottomSpeedHint(state);
     UILabel *label = DY778Read(view, @"bottomTextView");
     if (![label isKindOfClass:UILabel.class]) return;
     NSString *text = DY778PressHint(state); if (![label.text isEqual:text]) label.text = text;
@@ -204,13 +241,24 @@ static void DY778RefreshSpeedHint(DY778PressState *state) {
     if (!DY778SpeedStateCurrent(state) || !state.accepted || !state.session.active || state.settling) return;
     id portrait = DY778Read(state.owner, @"portraitContainer") ?: state.owner;
     UIView *view = DY778Read(portrait, @"longPressFastSpeedView");
-    if ([view isKindOfClass:UIView.class] && view.window && !view.hidden) {
+    BOOL hiddenByState=view==state.speedView && state.speedViewHiddenByUs;
+    if ([view isKindOfClass:UIView.class] && view.window && (!view.hidden || hiddenByState)) {
         state.speedView = view; DY778BindSpeedState(view, state);
+        if (DY778Bool(@"playback.homeFullscreen")) {
+            DY778HideBottomSpeedHint(view, state);
+            [state.fallbackHint removeFromSuperview]; state.fallbackHint = nil;
+            return;
+        }
+        DY778RestoreBottomSpeedHint(state);
         SEL update = NSSelectorFromString(@"updateSpeedLockBottomWithText:Type:");
         if (DY778PlaybackSignature([view class], update, 'v', "@q"))
             ((void (*)(id, SEL, id, long long))objc_msgSend)(view, update, DY778PressHint(state), state.armed ? 1 : 0);
         DY778CorrectSpeedHint(view, state);
         if ([DY778Read(view, @"bottomTextView") isKindOfClass:UILabel.class]) { [state.fallbackHint removeFromSuperview]; state.fallbackHint = nil; return; }
+    }
+    if (DY778Bool(@"playback.homeFullscreen")) {
+        [state.fallbackHint removeFromSuperview]; state.fallbackHint = nil;
+        return;
     }
     // 部分原生配置没有锁定 UI；保持同样的下滑手势可用。
     UIWindow *window = state.window; if (!window) return;
@@ -228,7 +276,8 @@ static void DY778RefreshSpeedHint(DY778PressState *state) {
 }
 static void DY778EndPressUI(DY778PressState *state) {
     DY778DismissSpeedToast(state.toastToken); state.toastToken = nil;
-    [state.fallbackHint removeFromSuperview]; state.fallbackHint = nil; state.speedView = nil;
+    [state.fallbackHint removeFromSuperview]; state.fallbackHint = nil;
+    DY778RestoreBottomSpeedHint(state); state.speedView = nil;
 }
 static void DY778DiscardPress(id owner) {
     DY778PressState *state = DY778PressStateForOwner(owner, NO); if (!state) return;
@@ -501,17 +550,92 @@ static void DY778InstallSpeedHintHooks(void) {
 static id DY778PlaybackModel(id owner) {
     return DY778Read(owner, @"model") ?: DY778Read(owner, @"awemeModel");
 }
-static BOOL DY778PlaybackVisible(id owner) {
-    UIViewController *controller = [owner isKindOfClass:UIViewController.class] ? owner : (DY778Read(owner, @"viewController") ?: DY778Read(owner, @"playerViewController"));
-    return [controller isKindOfClass:UIViewController.class] && controller.isViewLoaded && controller.view.window && !controller.isBeingDismissed;
+static id DY778PlaybackPlayer(id owner) {
+    return DY778Read(owner, @"playerController") ?: DY778Read(owner, @"playerViewController");
 }
-static void DY778PauseAtEnd(id owner) {
+static BOOL DY778PlaybackEndVideo(id model) {
+    return model && DY778Read(model, @"video") && !DY778Read(model, @"liveStreamURL") && ![DY778Read(model, @"isLive") boolValue];
+}
+// 同一底层播放器的多层控制器共享一次结束状态。先建立状态再调用原方法，
+// 才能识别原方法内部的自动 play/replay，并让 reset / 用户继续使整个旧状态失效。
+static DY778PlaybackEndState *DY778EndState(id owner, BOOL create) {
+    id model = DY778PlaybackModel(owner), player = DY778PlaybackPlayer(owner);
+    if (!model) return nil;
+    id anchor = player ?: owner;
+    @synchronized (DY778PlaybackEndState.class) {
+        DY778PlaybackEndState *token = objc_getAssociatedObject(anchor, &DY778EndTokenKey);
+        unsigned long epoch = atomic_load_explicit(&DY778EndEpoch, memory_order_relaxed);
+        if (token && (token.cancelled || token.model != model || token.player != player || token.epoch != epoch)) {
+            if (create) token.cancelled = YES;
+            token = nil;
+        }
+        if (!token && create) {
+            token = [DY778PlaybackEndState new]; token.model = model; token.player = player; token.epoch = epoch;
+            objc_setAssociatedObject(anchor, &DY778EndTokenKey, token, OBJC_ASSOCIATION_RETAIN);
+        }
+        if (token && create) objc_setAssociatedObject(owner, &DY778EndTokenKey, token, OBJC_ASSOCIATION_RETAIN);
+        return token;
+    }
+}
+static void DY778InvalidateEnd(id owner, BOOL continuing) {
+    @synchronized (DY778PlaybackEndState.class) {
+        DY778PlaybackEndState *local = objc_getAssociatedObject(owner, &DY778EndTokenKey);
+        DY778PlaybackEndState *shared = DY778EndState(owner, NO);
+        if (local && (!continuing || !DY778PlaybackFrameContainsObject(DY778EndStack, (__bridge const void *)local))) local.cancelled = YES;
+        if (shared && shared != local && (!continuing || !DY778PlaybackFrameContainsObject(DY778EndStack, (__bridge const void *)shared))) shared.cancelled = YES;
+    }
+}
+static BOOL DY778PlaybackVisible(id owner) {
+    if (!NSThread.isMainThread || UIApplication.sharedApplication.applicationState!=UIApplicationStateActive ||
+        [objc_getAssociatedObject(owner,&DY778EndHiddenKey) boolValue]) return NO;
+    UIViewController *controller=[owner isKindOfClass:UIViewController.class] ? owner :
+        (DY778Read(owner,@"viewController") ?: DY778Read(owner,@"playerViewController"));
+    if (![controller isKindOfClass:UIViewController.class] || !controller.isViewLoaded ||
+        !controller.viewIfLoaded.window || controller.viewIfLoaded.window!=DY778ActiveWindow() ||
+        controller.isBeingDismissed || controller.isMovingFromParentViewController ||
+        [objc_getAssociatedObject(controller,&DY778EndHiddenKey) boolValue]) return NO;
+    UIViewController *top=DY778TopController();
+    if (!top || ![controller.viewIfLoaded isDescendantOfView:top.viewIfLoaded]) return NO;
+    for (UIView *view=controller.viewIfLoaded;view;view=view.superview) if (view.hidden || view.alpha<.01) return NO;
+    for (UIViewController *page=controller;page;page=page.parentViewController) {
+        if (page.presentedViewController || [objc_getAssociatedObject(page,&DY778EndHiddenKey) boolValue]) return NO;
+        id current=DY778Read(page,@"currentAweme") ?: DY778Read(page,@"currentModel");
+        if (current && current!=DY778PlaybackModel(owner)) return NO;
+    }
+    return YES;
+}
+static void DY778ReleaseEndUserPause(id owner) {
+    DY778PlaybackEndState *token=objc_getAssociatedObject(owner,&DY778EndTokenKey);
+    if (!token) token=DY778EndState(owner,NO);
+    id paused=token.pausedOwner;
+    if (!NSThread.isMainThread || !token || token.cancelled || (!token.ownsUserPause && !token.ownsClickPause) || !paused ||
+        DY778PlaybackModel(paused)!=token.model || DY778PlaybackPlayer(paused)!=token.player) return;
+
+    SEL setter=NSSelectorFromString(@"setIsPausedByUserClick:");
+    if (token.ownsUserPause && (DY778PlaybackSignature([paused class],setter,'v',"B") || DY778PlaybackSignature([paused class],setter,'v',"c")))
+        ((void(*)(id,SEL,BOOL))objc_msgSend)(paused,setter,NO);
+    setter=NSSelectorFromString(@"setPauseBySingleClick:");
+    if (token.ownsClickPause && (DY778PlaybackSignature([paused class],setter,'v',"B") || DY778PlaybackSignature([paused class],setter,'v',"c")))
+        ((void(*)(id,SEL,BOOL))objc_msgSend)(paused,setter,NO);
+    token.ownsUserPause=NO;token.ownsClickPause=NO;
+}
+static void DY778PauseAtEnd(id owner,DY778PlaybackEndState *token) {
+    // 组件入口只有 pause；暂停图标和用户点按状态由同作品的可见 VC 管理。
+    if (!DY778PlaybackSignature([owner class], NSSelectorFromString(@"pauseWithAnimation"), 'v', "")) {
+        id controller = DY778Read(owner, @"playerViewController");
+        if (controller && DY778PlaybackModel(controller) == DY778PlaybackModel(owner) &&
+            DY778PlaybackPlayer(controller) == DY778PlaybackPlayer(owner) && DY778PlaybackVisible(controller)) owner = controller;
+    }
+    id clickBefore=DY778Read(owner,@"pauseBySingleClick");
     SEL paused = NSSelectorFromString(@"setIsPausedByUserClick:");
     Method setter = class_getInstanceMethod([owner class], paused);
     if (setter) {
         NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(setter)];
-        if (signature.numberOfArguments == 3 && signature.methodReturnType[0] == 'v' && strchr("Bc", [signature getArgumentTypeAtIndex:2][0]))
+        if (signature.numberOfArguments == 3 && signature.methodReturnType[0] == 'v' && strchr("Bc", [signature getArgumentTypeAtIndex:2][0])) {
+            id wasPaused=DY778Read(owner,@"isPausedByUserClick");
+            if (wasPaused && ![wasPaused boolValue]) { token.pausedOwner=owner;token.ownsUserPause=YES; }
             ((void (*)(id, SEL, BOOL))objc_msgSend)(owner, paused, YES);
+        }
     }
     SEL pause = NSSelectorFromString(@"pause");
     if (DY778PlaybackSignature([owner class], pause, 'B', "")) ((BOOL (*)(id, SEL))objc_msgSend)(owner, pause);
@@ -519,41 +643,54 @@ static void DY778PauseAtEnd(id owner) {
     SEL animation = NSSelectorFromString(@"pauseWithAnimation");
     if (![DY778Read(owner, @"pauseBySingleClick") boolValue] && DY778PlaybackSignature([owner class], animation, 'v', ""))
         ((void (*)(id, SEL))objc_msgSend)(owner, animation);
+    if (clickBefore && ![clickBefore boolValue] && [DY778Read(owner,@"pauseBySingleClick") boolValue]) {
+        token.pausedOwner=owner;token.ownsClickPause=YES;
+        objc_setAssociatedObject(owner,&DY778EndTokenKey,token,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
 }
-static void DY778QueueEndPause(id owner, id model, id player) {
-    if (!atomic_load_explicit(&DY778StopAtEnd, memory_order_relaxed) || !model) return;
-    if (DY778Read(model, @"liveStreamURL") || !DY778Read(model, @"video")) return;
-    DY778PlaybackEndState *token = [DY778PlaybackEndState new]; token.model = model; token.player = player;
-    objc_setAssociatedObject(owner, &DY778EndTokenKey, token, OBJC_ASSOCIATION_RETAIN);
+static void DY778QueueEndPause(id owner, DY778PlaybackEndState *token) {
+    if (!token || token.cancelled) return;
     __weak id weakOwner = owner;
     dispatch_block_t pause = ^{
         id current = weakOwner;
-        if (!current || !atomic_load_explicit(&DY778StopAtEnd, memory_order_relaxed) || objc_getAssociatedObject(current, &DY778EndTokenKey) != token || DY778PlaybackModel(current) != model || !DY778PlaybackVisible(current)) return;
-        id currentPlayer = DY778Read(current, @"playerController") ?: DY778Read(current, @"playerViewController");
-        if (player && currentPlayer != player) return;
-        DY778PauseAtEnd(current);
+        if (!current || token.cancelled || !atomic_load_explicit(&DY778StopAtEnd, memory_order_relaxed) ||
+            token.epoch != atomic_load_explicit(&DY778EndEpoch, memory_order_relaxed) ||
+            objc_getAssociatedObject(current, &DY778EndTokenKey) != token || !DY778PlaybackEndVideo(token.model) ||
+            DY778PlaybackModel(current) != token.model || DY778PlaybackPlayer(current) != token.player || !DY778PlaybackVisible(current)) return;
+        DY778PauseAtEnd(current,token);
     };
     if (NSThread.isMainThread) pause();
     dispatch_async(dispatch_get_main_queue(), pause);
 }
 static void DY778InstallEndInvalidation(NSString *name, NSString *method) {
     Class cls = NSClassFromString(name); SEL selector = NSSelectorFromString(method); NSString *key = [name stringByAppendingFormat:@".%@", method];
-    BOOL playing = [method isEqual:@"play"], modelSetter = [method isEqual:@"setModel:"];
-    if ([DY778PlaybackInstalled containsObject:key] || !DY778PlaybackSignature(cls, selector, playing ? 'B' : 'v', modelSetter ? "@" : "")) return;
+    BOOL boolArgument = [method isEqual:@"play:"], playing = [method isEqual:@"play"] || boolArgument;
+    BOOL objectArgument = [method hasPrefix:@"set"], continuing = playing || [method isEqual:@"playWithAnimation"] || [method isEqual:@"resumePlayVideo"];
+    const char *arguments = objectArgument ? "@" : boolArgument ? (DY778PlaybackSignature(cls, selector, 'B', "B") ? "B" : "c") : "";
+    if ([DY778PlaybackInstalled containsObject:key] || !DY778PlaybackSignature(cls, selector, playing ? 'B' : 'v', arguments)) return;
     __block IMP original = NULL; IMP replacement;
-    if (playing) replacement = imp_implementationWithBlock(^BOOL(id owner) {
+    if (boolArgument) replacement = imp_implementationWithBlock(^BOOL(id owner, BOOL value) {
         const void *hook = (__bridge const void *)key;
         if (DY778PlaybackFrameContains(DY778PlaybackStack, (__bridge const void *)owner, hook)) return NO;
         DY778PlaybackFrame frame = {(__bridge const void *)owner, hook, DY778PlaybackStack}; DY778PlaybackStack = &frame;
-        objc_setAssociatedObject(owner, &DY778EndTokenKey, nil, OBJC_ASSOCIATION_RETAIN);
+        DY778InvalidateEnd(owner, YES);
+        @try { return ((BOOL (*)(id,SEL,BOOL))original)(owner,selector,value); }
+        @finally { DY778PlaybackStack = frame.previous; }
+    });
+    else if (playing) replacement = imp_implementationWithBlock(^BOOL(id owner) {
+        const void *hook = (__bridge const void *)key;
+        if (DY778PlaybackFrameContains(DY778PlaybackStack, (__bridge const void *)owner, hook)) return NO;
+        DY778PlaybackFrame frame = {(__bridge const void *)owner, hook, DY778PlaybackStack}; DY778PlaybackStack = &frame;
+        DY778InvalidateEnd(owner, YES);
         @try { return ((BOOL (*)(id,SEL))original)(owner,selector); }
         @finally { DY778PlaybackStack = frame.previous; }
     });
-    else if (modelSetter) replacement = imp_implementationWithBlock(^(id owner, id model) {
+    else if (objectArgument) replacement = imp_implementationWithBlock(^(id owner, id model) {
         const void *hook = (__bridge const void *)key;
         if (DY778PlaybackFrameContains(DY778PlaybackStack, (__bridge const void *)owner, hook)) return;
         DY778PlaybackFrame frame = {(__bridge const void *)owner, hook, DY778PlaybackStack}; DY778PlaybackStack = &frame;
-        objc_setAssociatedObject(owner, &DY778EndTokenKey, nil, OBJC_ASSOCIATION_RETAIN);
+        DY778ReleaseEndUserPause(owner);
+        DY778InvalidateEnd(owner, NO);
         @try { ((void (*)(id,SEL,id))original)(owner,selector,model); }
         @finally { DY778PlaybackStack = frame.previous; }
     });
@@ -561,11 +698,35 @@ static void DY778InstallEndInvalidation(NSString *name, NSString *method) {
         const void *hook = (__bridge const void *)key;
         if (DY778PlaybackFrameContains(DY778PlaybackStack, (__bridge const void *)owner, hook)) return;
         DY778PlaybackFrame frame = {(__bridge const void *)owner, hook, DY778PlaybackStack}; DY778PlaybackStack = &frame;
-        objc_setAssociatedObject(owner, &DY778EndTokenKey, nil, OBJC_ASSOCIATION_RETAIN);
+        if (!continuing) DY778ReleaseEndUserPause(owner);
+        DY778InvalidateEnd(owner, continuing);
         @try { ((void (*)(id,SEL))original)(owner,selector); }
         @finally { DY778PlaybackStack = frame.previous; }
     });
     DY778PlaybackInstall(cls, selector, replacement, &original, key);
+}
+static void DY778InstallEndLifecycle(NSString *name,NSString *method,BOOL hidden) {
+    Class cls=NSClassFromString(name);SEL selector=NSSelectorFromString(method);
+    NSString *key=[name stringByAppendingFormat:@".%@",method];
+    BOOL argument=[method hasSuffix:@":"];
+    if ([DY778PlaybackInstalled containsObject:key] ||
+        !(DY778PlaybackSignature(cls,selector,'v',argument ? "B" : "") ||
+          (argument && DY778PlaybackSignature(cls,selector,'v',"c")))) return;
+    void (^invalidate)(id)=^(id owner) {
+        DY778ReleaseEndUserPause(owner);
+        DY778InvalidateEnd(owner,NO);
+        objc_setAssociatedObject(owner,&DY778EndHiddenKey,@(hidden),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    };
+    __block IMP original=NULL;IMP replacement;
+    if (argument) replacement=imp_implementationWithBlock(^(id owner,BOOL animated) {
+        invalidate(owner);
+        ((void(*)(id,SEL,BOOL))original)(owner,selector,animated);
+    });
+    else replacement=imp_implementationWithBlock(^(id owner) {
+        invalidate(owner);
+        ((void(*)(id,SEL))original)(owner,selector);
+    });
+    DY778PlaybackInstall(cls,selector,replacement,&original,key);
 }
 static void DY778InstallReplayGuard(NSString *name) {
     Class cls = NSClassFromString(name); SEL selector = NSSelectorFromString(@"replay"); NSString *key = [name stringByAppendingString:@".replay"];
@@ -573,11 +734,15 @@ static void DY778InstallReplayGuard(NSString *name) {
     __block IMP original = NULL;
     IMP replacement = imp_implementationWithBlock(^(id owner) {
         const void *hook = (__bridge const void *)key;
-        if (DY778PlaybackFrameContains(DY778ReplayStack, (__bridge const void *)owner, hook)) return;
-        DY778PlaybackFrame frame = {(__bridge const void *)owner, hook, DY778ReplayStack}; DY778ReplayStack = &frame;
-        objc_setAssociatedObject(owner, &DY778EndTokenKey, nil, OBJC_ASSOCIATION_RETAIN);
+        if (DY778PlaybackFrameContains(DY778PlaybackStack, (__bridge const void *)owner, hook)) return;
+        DY778PlaybackFrame frame = {(__bridge const void *)owner, hook, DY778PlaybackStack}; DY778PlaybackStack = &frame;
+        DY778PlaybackEndState *token = DY778EndState(owner, NO);
+        BOOL automatic = DY778PlaybackFrameContainsObject(DY778EndStack, (__bridge const void *)token);
+        id anchor = DY778PlaybackPlayer(owner) ?: owner;
+        DY778PlaybackFrame replay = {automatic ? NULL : (__bridge const void *)anchor, hook, DY778ReplayStack}; DY778ReplayStack = &replay;
+        DY778InvalidateEnd(owner, automatic);
         @try { ((void (*)(id, SEL))original)(owner, selector); }
-        @finally { DY778ReplayStack = frame.previous; }
+        @finally { DY778ReplayStack = replay.previous; DY778PlaybackStack = frame.previous; }
     });
     DY778PlaybackInstall(cls, selector, replacement, &original, key);
 }
@@ -589,23 +754,27 @@ static void DY778InstallEndHook(NSString *name, NSString *method) {
         const void *hook = (__bridge const void *)key;
         if (DY778PlaybackFrameContains(DY778PlaybackStack, (__bridge const void *)owner, hook)) return;
         DY778PlaybackFrame frame = {(__bridge const void *)owner, hook, DY778PlaybackStack}; DY778PlaybackStack = &frame;
-        BOOL requested = atomic_load_explicit(&DY778StopAtEnd, memory_order_relaxed) && DY778ReplayStack == NULL;
-        id model = requested ? DY778PlaybackModel(owner) : nil;
-        if ([method isEqual:@"playerWillStartNextLoopFinished:"]) {
-            DY778PlaybackEndState *pending = objc_getAssociatedObject(owner, &DY778EndTokenKey);
-            requested = requested && pending && pending.model == model;
-        }
-        id player = requested ? (DY778Read(owner, @"playerController") ?: DY778Read(owner, @"playerViewController")) : nil;
+        id anchor = DY778PlaybackPlayer(owner) ?: owner;
+        BOOL currentPlayer=callbackPlayer && callbackPlayer==DY778PlaybackPlayer(owner);
+        BOOL requested = currentPlayer && atomic_load_explicit(&DY778StopAtEnd, memory_order_relaxed) &&
+            (!NSThread.isMainThread || DY778PlaybackVisible(owner)) &&
+            !DY778PlaybackFrameContainsObject(DY778ReplayStack, (__bridge const void *)anchor) && DY778PlaybackEndVideo(DY778PlaybackModel(owner));
+        DY778PlaybackEndState *token = requested ? DY778EndState(owner, ![method isEqual:@"playerWillStartNextLoopFinished:"]) : nil;
+        // Finished 只是已有结束事务的补偿，不能把用户 replay 重新解释为结束。
+        if (token) objc_setAssociatedObject(owner, &DY778EndTokenKey, token, OBJC_ASSOCIATION_RETAIN);
+        DY778PlaybackFrame end = {(__bridge const void *)token, hook, DY778EndStack}; DY778EndStack = &end;
         @try { ((void (*)(id, SEL, id))original)(owner, selector, callbackPlayer); }
         @finally {
-            DY778PlaybackStack = frame.previous;
-            if (requested && DY778PlaybackModel(owner) == model) DY778QueueEndPause(owner, model, player);
+            DY778EndStack = end.previous; DY778PlaybackStack = frame.previous;
+            DY778QueueEndPause(owner, token);
         }
     });
     DY778PlaybackInstall(cls, selector, replacement, &original, key);
 }
 static void DY778PlaybackReload(void) {
-    atomic_store_explicit(&DY778StopAtEnd, DY778Bool(@"playback.stopAtEnd"), memory_order_relaxed);
+    BOOL stop = DY778Bool(@"playback.stopAtEnd") && !DY778Bool(@"autoPlay.enabled");
+    if (atomic_exchange_explicit(&DY778StopAtEnd, stop, memory_order_relaxed) != stop)
+        atomic_fetch_add_explicit(&DY778EndEpoch, 1, memory_order_relaxed);
     double stored = DY778Number(@"playback.longPressRate"), rate = DY778PlaybackRate(stored);
     if (!isfinite(stored) || stored != rate) [DY778Preferences() setDouble:rate forKey:@"playback.longPressRate"];
     double previousRate = atomic_exchange_explicit(&DY778LongPressRate, rate, memory_order_relaxed);
@@ -620,31 +789,39 @@ void DY778InstallPlaybackHooks(void) {
     static dispatch_once_t once; dispatch_once(&once, ^{
         DY778PlaybackInstalled = [NSMutableSet set]; DY778PressOwners = [NSHashTable weakObjectsHashTable]; DY778PlaybackReload();
         [NSNotificationCenter.defaultCenter addObserverForName:DY778PreferencesChangedNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
-            NSString *key = note.userInfo[@"key"]; if (!key.length || [key hasPrefix:@"playback."]) DY778PlaybackReload();
+            NSString *key = note.userInfo[@"key"]; if (!key.length || [key hasPrefix:@"playback."] || [key isEqual:@"autoPlay.enabled"]) DY778PlaybackReload();
         }];
         [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {
+            atomic_fetch_add_explicit(&DY778EndEpoch,1,memory_order_relaxed);
             for (id owner in DY778PressOwners.allObjects) DY778RestorePress(owner);
         }];
     });
-    DY778InstallRateGetter(@"AWEDSpeedBasicConfig", @"longPressSpeed", NO);
-    DY778InstallRateGetter(@"AFDLongPressFastSpeedHelper", @"longPressFastSpeedValue", YES);
-    DY778InstallRateGetter(@"AWEDSpeedPortraitContainer", @"longPressSpeedValue", NO);
-    DY778InstallRateGetter(@"AWEDSpeedLockSpeedContainer", @"longPressSpeedValue", NO);
-    for (NSString *name in @[@"AWEDSpeedCoreContainer", @"AWEPlayInteractionSpeedController", @"AFDPureModePageLongPressFastSpeedController"]) {
-        DY778InstallRateGetter(name, @"longPressFastSpeedValue", NO);
-        DY778InstallGesture(name, [name isEqual:@"AWEDSpeedCoreContainer"] ? @"handleFastSpeed:" : @"handleLongPressFastSpeed:");
-        DY778InstallRestore(name, @"setData:", YES); DY778InstallRestore(name, @"reset", NO); DY778InstallRestore(name, @"viewWillDisappear", NO);
+    if (DY778Bool(@"playback.longPressEnabled")) {
+        DY778InstallRateGetter(@"AWEDSpeedBasicConfig", @"longPressSpeed", NO);
+        DY778InstallRateGetter(@"AFDLongPressFastSpeedHelper", @"longPressFastSpeedValue", YES);
+        DY778InstallRateGetter(@"AWEDSpeedPortraitContainer", @"longPressSpeedValue", NO);
+        DY778InstallRateGetter(@"AWEDSpeedLockSpeedContainer", @"longPressSpeedValue", NO);
+        for (NSString *name in @[@"AWEDSpeedCoreContainer", @"AWEPlayInteractionSpeedController", @"AFDPureModePageLongPressFastSpeedController"]) {
+            DY778InstallRateGetter(name, @"longPressFastSpeedValue", NO);
+            DY778InstallGesture(name, [name isEqual:@"AWEDSpeedCoreContainer"] ? @"handleFastSpeed:" : @"handleLongPressFastSpeed:");
+            DY778InstallRestore(name, @"setData:", YES); DY778InstallRestore(name, @"reset", NO); DY778InstallRestore(name, @"viewWillDisappear", NO);
+        }
+        for (NSString *name in @[@"AWEDSpeedLockSpeedContainer", @"AWEPlayInteractionSpeedController", @"AFDPureModePageLongPressFastSpeedController"])
+            DY778InstallLockEnd(name, ![name isEqualToString:@"AFDPureModePageLongPressFastSpeedController"]);
+        DY778InstallSpeedHintHooks();
+        DY778InstallRestore(@"AWEDPlayerSpeedController", @"setData:", YES);
+        DY778InstallRestore(@"AWEDPlayerSpeedController", @"reset", NO);
+        DY778InstallRestore(@"AWEDPlayerSpeedController", @"viewWillDisappear", NO);
     }
-    for (NSString *name in @[@"AWEDSpeedLockSpeedContainer", @"AWEPlayInteractionSpeedController", @"AFDPureModePageLongPressFastSpeedController"]) {
-        DY778InstallLockEnd(name, ![name isEqualToString:@"AFDPureModePageLongPressFastSpeedController"]);
-    }
-    DY778InstallSpeedHintHooks();
-    DY778InstallRestore(@"AWEDPlayerSpeedController", @"setData:", YES);
-    DY778InstallRestore(@"AWEDPlayerSpeedController", @"reset", NO);
-    DY778InstallRestore(@"AWEDPlayerSpeedController", @"viewWillDisappear", NO);
-    for (NSString *name in @[@"AWEDPlayerVideoController", @"AWEDPlayerVideoController_Merge", @"AWEDPlayerViewController", @"AWEDPlayerViewController_Merge", @"AWEDPlayerFeedPlayerViewController", @"AWEAwemePlayVideoViewController"]) {
-        DY778InstallReplayGuard(name);
-        for (NSString *method in @[@"play", @"setModel:", @"reset"]) DY778InstallEndInvalidation(name,method);
-        for (NSString *method in @[@"playerWillLoopPlaying:", @"playerWillStartNextLoop:", @"playerWillStartNextLoopFinished:"]) DY778InstallEndHook(name, method);
+    if (DY778Bool(@"playback.stopAtEnd")) {
+        for (NSString *name in @[@"AWEDPlayerVideoController", @"AWEDPlayerVideoController_Merge", @"AWEDPlayerViewController", @"AWEDPlayerViewController_Merge", @"AWEDPlayerFeedPlayerViewController", @"AWEAwemePlayVideoViewController", @"AWEPlayVideoViewController", @"AWEDPlayerComponentVideoPlayer"]) {
+            DY778InstallReplayGuard(name);
+            for (NSString *method in @[@"viewWillDisappear:",@"viewDidDisappear:",@"viewWillDisappear"])
+                DY778InstallEndLifecycle(name,method,YES);
+            for (NSString *method in @[@"viewWillAppear:",@"viewDidAppear:",@"willDisplay"])
+                DY778InstallEndLifecycle(name,method,NO);
+            for (NSString *method in @[@"play", @"play:", @"playWithAnimation", @"resumePlayVideo", @"setModel:", @"setPlayerController:", @"setPlayerViewController:", @"reset", @"resetForReuse", @"resetForTransition"]) DY778InstallEndInvalidation(name,method);
+            for (NSString *method in @[@"playerWillLoopPlaying:", @"playerWillStartNextLoop:", @"playerWillStartNextLoopFinished:"]) DY778InstallEndHook(name, method);
+        }
     }
 }

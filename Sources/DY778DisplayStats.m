@@ -650,7 +650,7 @@ static void DY778StatsProfileRefresh(id self, SEL selector, unsigned long long t
         if (DY778DisplayStatsShouldResetOnPull(DY778Bool(DY778StatsEnabledKey), YES, type, ownHomepage,
                 DY778DisplayStatsSameAccount(YES, owner.UTF8String, account.UTF8String), config.count) && DY778StatsSaveConfig(account, @{})) {
             frame->restored = YES;
-            DY778Toast(@"已恢复当前账号的全部数字");
+            DY778SuccessToast(@"已恢复当前账号的全部数字");
         }
     }
     DY778StatsOriginalProfileRefresh(self, selector, type, completion);
@@ -817,7 +817,7 @@ static void DY778StatsEditField(UIViewController *presenter, NSString *account, 
         }
         if (!saved) return;
         if (changed) changed();
-        DY778Toast(result == DY778DisplayStatsCustom ? @"显示数字已更新" : videoID.length ? @"此项已跟随通用设置" : @"此项已恢复原值");
+        DY778SuccessToast(result == DY778DisplayStatsCustom ? @"显示数字已更新" : videoID.length ? @"此项已跟随通用设置" : @"此项已恢复原值");
     }]];
     if (videoID.length && ![presenter isKindOfClass:DY778StatsVideoController.class]) [alert addAction:[UIAlertAction actionWithTitle:@"编辑此作品全部数字" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1009,7 +1009,7 @@ static void DY778StatsBindLegacyProfile(id view) {
             if (![self validate]) return;
             NSDictionary *entry = original ? @{@"original": @YES, @"title": DY778StatsVideoTitle(self.accountID, self.videoID)} : @{};
             DY778StatsSaveVideoEntry(self.accountID, self.videoID, entry); [self refresh];
-            DY778Toast(original ? @"此作品已恢复原始数字" : @"此作品已跟随通用设置");
+            DY778SuccessToast(original ? @"此作品已恢复原始数字" : @"此作品已跟随通用设置");
         });
 }
 @end
@@ -1148,7 +1148,7 @@ static UIViewController *DY778StatsVideosController(void) {
         DY778Confirm(self, @"恢复当前账号原状？", @"将清除当前账号的主页及全部作品数字设置，恢复真实显示。总开关保持原状态，其他账号不受影响。", @"恢复原状", YES, ^{
             if (![self validateAccount:account]) return;
             [self saveConfig:@{} account:account];
-            DY778Toast(@"已恢复当前账号的原始显示");
+            DY778SuccessToast(@"已恢复当前账号的原始显示");
         });
         return;
     }

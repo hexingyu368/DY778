@@ -1,0 +1,19 @@
+{
+  "code": 200,
+  "data": {
+    "title": "沿着海边慢慢走",
+    "authorname": "示例作者",
+    "author_avatar_url": "https://media.example.com/avatar.jpg",
+    "create_time": "2026-11-29 12:30",
+    "ip_location": "浙江 杭州",
+    "music_name": "海边原声",
+    "music_url": "https://media.example.com/music.mp3",
+    "play_count_fuzzy": "1.2万",
+    "play_count_exact": 12345,
+    "aweme_id": "demo-video-001",
+    "url": "https://media.example.com/original.mp4",
+    "LEVEL": "原画 1080 × 1920",
+    "size": "18.6 MB",
+    "fps": 60
+  }
+}

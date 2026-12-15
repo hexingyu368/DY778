@@ -23,6 +23,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)prune;
 - (void)save;
 - (void)flush;
+- (void)performBackupRead:(void (^)(void))action;
 - (NSUInteger)storageBytes;
 @end
+BOOL DY778RadarBackupDocumentValid(id document, NSString *filename);
 NS_ASSUME_NONNULL_END

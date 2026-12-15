@@ -1,9 +1,11 @@
 #import "DY778RadarNetwork.h"
+#import "DY778AccountScope.h"
 @interface DY778RadarRequest : NSObject
 @property(nonatomic, copy) NSString *url;
 @property(nonatomic, copy) NSDictionary *params;
 @property(nonatomic, copy) NSString *owner;
 @property(nonatomic, copy) NSString *account;
+@property(nonatomic) NSUInteger accountGeneration;
 @property(nonatomic, copy) DY778RadarReply completion;
 @property(nonatomic, strong) id task;
 @property(nonatomic, copy) DY778RadarStartOperation start;
@@ -20,24 +22,9 @@
 @property(nonatomic) NSTimeInterval lastStarted;
 @end
 NSString *DY778RadarCurrentAccount(void) {
-    id service = DY778RadarCall(NSClassFromString(@"AWEUserService"), @"sharedService", @[]);
-    NSString *uid = DY778RadarString(DY778RadarCall(service, @"userID", @[]));
-    if (!DY778RadarIdentifier(uid) || [uid isEqual:@"0"]) return @"";
-    return uid;
+    return DY778AccountScopeCurrentID();
 }
-NSString *DY778RadarDiagnosticText(NSError *error) {
-    // 不含账号 ID、请求参数、Cookie 或响应体。
-    NSDictionary *info = NSBundle.mainBundle.infoDictionary;
-    Class database = NSClassFromString(@"AWEIMUserDBManager");
-    Class search = NSClassFromString(@"AWESearchUserManager");
-    SEL local = NSSelectorFromString(@"localContactListWithReadScene:completion:");
-    SEL query = NSSelectorFromString(@"fetchUsersWithKeyword:cursor:isPullToRefresh:completion:");
-    return [NSString stringWithFormat:@"特别关注 %@\n抖音 %@ (%@)\n阶段：%@\n错误：%@ / %ld\n联系人入口：%@ / 异步 %@\n用户搜索入口：%@",
-        DY778RadarVersion, DY778RadarString(info[@"CFBundleShortVersionString"]), DY778RadarString(info[@"CFBundleVersion"]),
-        DY778RadarString(error.userInfo[@"DY778RadarEndpoint"]), error.domain, (long)error.code,
-        database ? @"存在" : @"缺失", [database instancesRespondToSelector:local] ? @"存在" : @"缺失",
-        [search instancesRespondToSelector:query] ? @"存在" : @"缺失"];
-}
+
 @implementation DY778RadarNetwork
 + (instancetype)shared {
     static DY778RadarNetwork *network; static dispatch_once_t once;
@@ -47,6 +34,7 @@ NSString *DY778RadarDiagnosticText(NSError *error) {
     if ((self = [super init])) {
         _queue = [NSMutableArray array];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(cancelAll) name:UIApplicationWillResignActiveNotification object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(accountChanged) name:DY778AccountScopeChangedNotification object:nil];
     }
     return self;
 }
@@ -66,6 +54,7 @@ NSString *DY778RadarDiagnosticText(NSError *error) {
 - (void)enqueue:(DY778RadarRequest *)request {
     NSAssert(NSThread.isMainThread, @"Network broker is confined to main thread");
     request.account = DY778RadarCurrentAccount();
+    request.accountGeneration = DY778AccountScopeGeneration();
     if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive || !request.account.length) {
         request.completion(nil, DY778RadarError(401, @"请保持抖音在前台，并先登录账号。")); return;
     }
@@ -86,7 +75,7 @@ NSString *DY778RadarDiagnosticText(NSError *error) {
     if (self.active || !self.queue.count) return;
     if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) { [self cancelAll]; return; }
     DY778RadarRequest *r = self.queue.firstObject; [self.queue removeObjectAtIndex:0]; self.active = r;
-    if (![r.account isEqual:DY778RadarCurrentAccount()]) { [self finish:r value:nil error:DY778RadarError(-999, @"账号已切换，请重新操作。")]; return; }
+    if (!DY778AccountScopeMatches(r.account,r.accountGeneration)) { [self finish:r value:nil error:DY778RadarError(-999, @"账号已切换，请重新操作。")]; return; }
     self.lastStarted = NSProcessInfo.processInfo.systemUptime;
     __weak typeof(self) weakSelf = self; __weak DY778RadarRequest *weakRequest = r;
     r.deadline = [NSTimer timerWithTimeInterval:15 repeats:NO block:^(NSTimer *timer) {
@@ -107,10 +96,10 @@ NSString *DY778RadarDiagnosticText(NSError *error) {
         DY778RadarIsCurrent current = ^BOOL {
             DY778RadarRequest *request = weakRequest;
             return request && !request.finished && UIApplication.sharedApplication.applicationState == UIApplicationStateActive &&
-                [request.account isEqual:DY778RadarCurrentAccount()];
+                DY778AccountScopeMatches(request.account,request.accountGeneration);
         };
         @try { r.cancellation = r.start(reply, current); }
-        @catch (__unused NSException *exception) { reply(nil, DY778RadarError(502, @"抖音数据服务未能完成操作，请重试或复制诊断。")); }
+        @catch (__unused NSException *exception) { reply(nil, DY778RadarError(502, @"抖音数据服务未能完成操作，请稍后重试。")); }
         r.start = nil;
         return;
     }
@@ -151,7 +140,7 @@ NSString *DY778RadarDiagnosticText(NSError *error) {
 - (void)finish:(DY778RadarRequest *)request value:(id)value error:(NSError *)error {
     if (request.finished) return;
     request.finished = YES; [request.deadline invalidate]; request.deadline = nil; request.task = nil;
-    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive || ![request.account isEqual:DY778RadarCurrentAccount()]) {
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive || !DY778AccountScopeMatches(request.account,request.accountGeneration)) {
         value = nil; error = DY778RadarError(-999, @"已暂停请求。");
     }
     if (error) {
@@ -190,5 +179,19 @@ NSString *DY778RadarDiagnosticText(NSError *error) {
     DY778RadarRequest *active = self.active; [self cancelRequest:active];
     if (active) [self finish:active value:nil error:DY778RadarError(-999, @"已暂停请求。")];
     for (DY778RadarRequest *r in queued) [self finish:r value:nil error:DY778RadarError(-999, @"已暂停请求。")];
+}
+- (void)accountChanged {
+
+    NSMutableArray *stale = [NSMutableArray array];
+    for (DY778RadarRequest *request in self.queue.copy)
+        if (!DY778AccountScopeMatches(request.account,request.accountGeneration)) {
+            [self.queue removeObject:request]; [stale addObject:request];
+        }
+    DY778RadarRequest *active = self.active;
+    if (active && !DY778AccountScopeMatches(active.account,active.accountGeneration)) {
+        [self cancelRequest:active]; [stale addObject:active];
+    }
+    for (DY778RadarRequest *request in stale) [self finish:request value:nil error:DY778RadarError(-999, @"账号已切换，已暂停请求。")];
+    if (!self.queue.count && !self.active) { [self.pumpTimer invalidate]; self.pumpTimer = nil; }
 }
 @end

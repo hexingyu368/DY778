@@ -8,6 +8,7 @@ FOUNDATION_EXPORT NSNotificationName const DY778PreferencesChangedNotification;
 FOUNDATION_EXPORT NSNotificationName const DY778RecallChangedNotification;
 FOUNDATION_EXPORT NSNotificationName const DY778RecallDetectedNotification;
 FOUNDATION_EXPORT void DY778RegisterDefaults(void);
+FOUNDATION_EXPORT NSDictionary *DY778DefaultValues(void);
 FOUNDATION_EXPORT void DY778ResetSettings(void);
 FOUNDATION_EXPORT NSUserDefaults *DY778Preferences(void);
 FOUNDATION_EXPORT BOOL DY778Bool(NSString *key);
@@ -33,17 +34,31 @@ FOUNDATION_EXPORT UIColor *DY778CardBackground(void);
 FOUNDATION_EXPORT UIImage *DY778MenuIcon(NSString *symbol);
 FOUNDATION_EXPORT UIColor *DY778ColorFromHex(NSString *hex, UIColor *fallback);
 FOUNDATION_EXPORT void DY778StyleController(UIViewController *controller);
+FOUNDATION_EXPORT void DY778AfterAlertDismissal(UIAlertController *alert, dispatch_block_t action);
 FOUNDATION_EXPORT void DY778PresentController(UIViewController *source, UIViewController *controller);
 FOUNDATION_EXPORT void DY778Toast(NSString *message);
+FOUNDATION_EXPORT void DY778SuccessToast(NSString *message);
 FOUNDATION_EXPORT void DY778ShowToast(NSString *channel, NSString *message, BOOL loading, BOOL success);
+FOUNDATION_EXPORT void DY778ShowToastInWindow(NSString *channel, NSString *message, UIWindow *window, BOOL (^isCurrent)(void), dispatch_block_t didShow);
+FOUNDATION_EXPORT void DY778ShowSuccessToastInWindow(NSString *channel, NSString *message, UIWindow *window, BOOL (^isCurrent)(void), dispatch_block_t didShow);
+
+FOUNDATION_EXPORT void DY778EnqueueLiveToast(NSString *key, NSString *channel, NSString *message, BOOL success,
+    UIWindow *window, BOOL (^isCurrent)(void), dispatch_block_t didShow);
 FOUNDATION_EXPORT void DY778DismissToast(NSString *channel);
 FOUNDATION_EXPORT void DY778BeginProgressToast(NSString *channel, NSString *token, NSString *message, dispatch_block_t stopAction);
 FOUNDATION_EXPORT void DY778ShowProgressToast(NSString *channel, NSString *token, NSString *message, dispatch_block_t stopAction);
+FOUNDATION_EXPORT void DY778UpdateProgressToast(NSString *channel, NSString *token, NSString *message, double fraction);
 FOUNDATION_EXPORT void DY778FinishProgressToast(NSString *channel, NSString *token, NSString *message, BOOL success);
+
+FOUNDATION_EXPORT void DY778BeginProgressToastInWindow(NSString *channel, NSString *token, NSString *message,
+    dispatch_block_t stopAction, UIWindow *window, BOOL (^isCurrent)(void));
+FOUNDATION_EXPORT void DY778FinishProgressToastInWindow(NSString *channel, NSString *token, NSString *message,
+    BOOL success, UIWindow *window, BOOL (^isCurrent)(void));
 FOUNDATION_EXPORT void DY778DismissProgressToast(NSString *channel, NSString *token);
 FOUNDATION_EXPORT void DY778ShowSpeedToast(NSString *token, double rate);
 FOUNDATION_EXPORT void DY778DismissSpeedToast(NSString *token);
 FOUNDATION_EXPORT void DY778ShowSpeedResultToast(BOOL locked, double rate);
+FOUNDATION_EXPORT void DY778ConfirmEmphasized(UIViewController *source, NSString *title, NSString *message, NSString *confirmTitle, NSArray<NSString *> *warnings, dispatch_block_t action);
 FOUNDATION_EXPORT void DY778ShowNotice(UIViewController *source, NSString *title, NSString *message);
 FOUNDATION_EXPORT void DY778Confirm(UIViewController *source, NSString *title, NSString *message,
                                   NSString *confirmTitle, BOOL destructive, dispatch_block_t action);
@@ -56,3 +71,6 @@ FOUNDATION_EXPORT NSAttributedString *DY778WarningText(NSString *text, UIFont *f
 FOUNDATION_EXPORT void DY778InstallCoreHooks(void);
 FOUNDATION_EXPORT void DY778InstallSettingsHook(void);
 FOUNDATION_EXPORT UIViewController *DY778SettingsController(void);
+FOUNDATION_EXPORT UIViewController *DY778SettingsPageController(NSString *page);
+
+FOUNDATION_EXPORT void DY778PresentLiveController(UIViewController *source, UIViewController *controller, UIViewController *host);

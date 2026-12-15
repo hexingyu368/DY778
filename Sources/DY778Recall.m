@@ -15,6 +15,7 @@
 #import "DY778RecallMediaView.h"
 #import "DY778ArchiveNative.h"
 #import "DY778Avatar.h"
+#import "DY778AccountScope.h"
 
 static char kDY778MessageSnapshot, kDY778MessageRecalled, kDY778MessageAccount, kDY778MessageGuard, kDY778HydrationRequested, kDY778ExtraMessage, kDY778LiveRecall, kDY778ObservedContent, kDY778SuppressLive, kDY778SystemNotice;
 static id (*DY778OriginalContent)(id, SEL);
@@ -91,7 +92,8 @@ static DY778RecallFastState *DY778FastState(id message, BOOL create) {
     return state;
 }
 static BOOL DY778FastAllowed(DY778RecallFastState *state) {
-    return atomic_load_explicit(&DY778RecallSwitch, memory_order_relaxed) && state.allowed;
+    return atomic_load_explicit(&DY778RecallSwitch, memory_order_relaxed) && state.allowed &&
+        state.account.length && [state.account isEqual:DY778AccountScopeKnownID()];
 }
 static void DY778RefreshRecallPolicy(void);
 static void DY778ObserveMessageNow(id message);
@@ -244,7 +246,8 @@ BOOL DY778RecallEnabledForMessage(id message) {
 static BOOL DY778EvaluateMessagePolicy(id message) {
     NSString *conversation = DY778Identifier(DY778Read(message, @"belongingConversationIdentifier"));
     if (!conversation.length) conversation = DY778Identifier(DY778Read(message, @"conversationID"));
-    return message && DY778RecallEnabledForAccountConversation(DY778MessageAccountID(message), conversation);
+    NSString *account = DY778MessageAccountID(message);
+    return message && account.length && [account isEqual:DY778CurrentAccountID()] && DY778RecallEnabledForAccountConversation(account, conversation);
 }
 void DY778SetConversationRecallEnabled(NSString *conversationID, BOOL enabled) {
     NSString *key = DY778ConversationPreferenceKey(DY778CurrentAccountID(), conversationID);
@@ -285,6 +288,7 @@ static BOOL DY778RawRecalled(id message) {
 static NSString *DY778SafeLocalPath(id value) {
     NSString *path = [value isKindOfClass:NSURL.class] ? ([value isFileURL] ? [value path] : nil) : ([value isKindOfClass:NSString.class] ? value : nil);
     if ([path hasPrefix:@"file://"]) path = [NSURL URLWithString:path].path;
+    path = DY778ArchiveMediaPath(path);
     if (!path.length || ![path isAbsolutePath]) return nil;
     NSString *standard = path.stringByStandardizingPath;
     return [standard hasPrefix:[NSHomeDirectory().stringByStandardizingPath stringByAppendingString:@"/"]] ? standard : nil;
@@ -1201,11 +1205,13 @@ static void DY778RememberMessage(id message, NSDictionary *content, BOOL recalle
     if ([record[@"recalled"] boolValue]) state.recalled = YES;
     if (!state.profileRequested && ![record[@"identityCaptured"] boolValue] && [record[@"sender"] length]) {
         state.profileRequested = YES; __weak id weakMessage = message; NSString *key = record[@"key"];
+        NSUInteger profileGeneration = DY778AccountScopeGeneration();
         DY778GetLocalUserProfile(record[@"account"], record[@"sender"], ^(NSDictionary *profile) {
             if (![profile[@"name"] length] && ![profile[@"avatar"] length]) return;
             dispatch_async(DY778ObservationQueue(), ^{
                 id live = weakMessage; DY778RecallFastState *current = DY778FastState(live, NO);
-                if (!live || !DY778FastAllowed(current) || ![key isEqual:current.key] || [[DY778RecallStore shared] isForgotten:key]) return;
+                if (!live || !DY778FastAllowed(current) || ![key isEqual:current.key] ||
+                    !DY778AccountScopeMatches(record[@"account"],profileGeneration) || [[DY778RecallStore shared] isForgotten:key]) return;
                 NSDictionary *prior = current.snapshot;
                 if ([prior[@"recalled"] boolValue] && [prior[@"identityCaptured"] boolValue]) return;
                 NSMutableDictionary *updated = [prior mutableCopy]; if (!updated) return;
@@ -1261,11 +1267,15 @@ static void DY778ObserveMessageNow(id message) {
             NSDictionary *provisional = DY778BuildSnapshot(message, content, recalled);
             if (provisional) { DY778PublishRecallSnapshot(state, provisional); if (recalled) DY778ScheduleRecallNotification(); }
             NSString *legacyKey = DY778RecordKey(state.account, state.conversation, DY778Identifier(DY778Read(message, @"identifier")));
+            NSString *hydrationAccount = state.account; NSUInteger hydrationGeneration = DY778AccountScopeGeneration();
             __weak id weakMessage = message;
             [[DY778RecallStore shared] loadRecordForKey:key account:state.account conversation:state.conversation server:state.serverID legacyKey:legacyKey completion:^(NSDictionary *stored) {
                 dispatch_async(DY778ObservationQueue(), ^{
                     id live = weakMessage; DY778RecallFastState *currentState = DY778FastState(live, NO);
                     if (!live || ![key isEqual:currentState.key]) return;
+                    if (!DY778AccountScopeMatches(hydrationAccount,hydrationGeneration)) {
+                        objc_setAssociatedObject(live, &kDY778HydrationRequested, nil, OBJC_ASSOCIATION_RETAIN); return;
+                    }
                     objc_setAssociatedObject(live, &kDY778HydrationRequested, @YES, OBJC_ASSOCIATION_RETAIN);
                     if ([[DY778RecallStore shared] isForgotten:key] || [[DY778RecallStore shared] isForgotten:legacyKey]) { currentState.allowed = NO; return; }
                     NSString *resolvedKey = stored[@"key"] ?: key;
@@ -1303,8 +1313,10 @@ void DY778ObserveMessage(id message) {
     if (!message || !atomic_load_explicit(&DY778RecallSwitch, memory_order_relaxed)) return;
     DY778RecallFastState *state = DY778FastState(message, YES);
     if (atomic_exchange_explicit(&state->queued, true, memory_order_acq_rel)) return;
+    NSUInteger accountGeneration = 0; NSString *account = DY778AccountScopeCaptureKnownID(&accountGeneration);
     dispatch_async(DY778ObservationQueue(), ^{
         atomic_store_explicit(&state->queued, false, memory_order_release);
+        if (!DY778AccountScopeMatches(account,accountGeneration)) return;
         if (atomic_load_explicit(&state->nativeMutations, memory_order_acquire)) return;
         DY778ObservationDepth++;
         @try { DY778ObserveMessageNow(message); }
@@ -1414,6 +1426,11 @@ static void DY778ApplyMessage(id message, SEL selector, id model, void (*origina
 }
 static void DY778ApplyHook(id message, SEL selector, id model) { DY778ApplyMessage(message, selector, model, DY778OriginalApply); }
 static void DY778ApplyV2Hook(id message, SEL selector, id model) { DY778ApplyMessage(message, selector, model, DY778OriginalApplyV2); }
+void DY778RecallWithBackupRead(void (^action)(void)) {
+    if (!action || NSThread.isMainThread) return;
+    if (dispatch_get_specific(DY778StoreQueueKey)) { action(); return; }
+    dispatch_sync([DY778RecallStore shared].queue, action);
+}
 void DY778ClearRecallArchive(void) {
     NSString *account = DY778CurrentAccountID();
     [[DY778RecallStore shared] removeForAccount:account key:nil completion:nil];
@@ -1503,6 +1520,7 @@ static UITableViewCell *DY778ArchiveCell(NSString *title, NSString *detail, NSSt
 - (void)viewDidLoad {
     [super viewDidLoad]; self.title = @"完整消息数据"; DY778StyleController(self);
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(checkAccount) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(checkAccount) name:DY778AccountScopeChangedNotification object:nil];
     UITextView *text = [[UITextView alloc] initWithFrame:self.view.bounds];
     text.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     text.editable = NO; text.backgroundColor = DY778Background(); text.textColor = UIColor.labelColor;
@@ -1524,7 +1542,7 @@ static UITableViewCell *DY778ArchiveCell(NSString *title, NSString *detail, NSSt
 - (void)copyData {
     if (![self.record[@"account"] isEqual:DY778CurrentAccountID()]) { [self checkAccount]; return; }
     NSData *data = [NSJSONSerialization dataWithJSONObject:self.record ?: @{} options:NSJSONWritingPrettyPrinted error:nil];
-    UIPasteboard.generalPasteboard.string = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]; DY778Toast(@"消息数据已复制");
+    UIPasteboard.generalPasteboard.string = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]; DY778SuccessToast(@"消息数据已复制");
 }
 @end
 
@@ -1713,6 +1731,7 @@ static char kDY778ArchivePlayerStatus;
 - (void)viewDidLoad {
     [super viewDidLoad]; self.title = @"撤回消息"; DY778StyleController(self); self.record = DY778RecallEnrichRecord(self.record);
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(checkAccount) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(checkAccount) name:DY778AccountScopeChangedNotification object:nil];
     self.tableView.backgroundColor = DY778Background(); self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 64; self.temporaryFiles = [NSMutableArray array];
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"trash"] style:UIBarButtonItemStylePlain target:self action:@selector(deleteRecord)];
@@ -1793,7 +1812,7 @@ static char kDY778ArchivePlayerStatus;
     if (indexPath.section != 0) return nil;
     return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil actionProvider:^UIMenu *(NSArray *suggested) {
         UIAction *copy = [UIAction actionWithTitle:@"复制消息内容" image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil handler:^(__unused UIAction *action) {
-            UIPasteboard.generalPasteboard.string = DY778RecordSummary(self.record); DY778Toast(@"消息内容已复制");
+            UIPasteboard.generalPasteboard.string = DY778RecordSummary(self.record); DY778SuccessToast(@"消息内容已复制");
         }];
         return [UIMenu menuWithTitle:@"" children:@[copy]];
     }];
@@ -1878,7 +1897,7 @@ static char kDY778ArchivePlayerStatus;
     DY778Confirm(self, @"删除这条记录？", @"仅删除DY778保存的本地消息记录，删除后无法恢复。", @"删除记录", YES, ^{
         typeof(self) self = weakSelf; if (!self) return;
         [[DY778RecallStore shared] removeForAccount:self.record[@"account"] key:self.record[@"key"] completion:^{
-            [self.navigationController popViewControllerAnimated:YES]; DY778Toast(@"记录已删除");
+            [self.navigationController popViewControllerAnimated:YES]; DY778SuccessToast(@"记录已删除");
         }];
     });
 }
@@ -1952,6 +1971,7 @@ static char kDY778ArchivePlayerStatus;
     self.refreshControl = [UIRefreshControl new]; self.refreshControl.tintColor = DY778Accent(); [self.refreshControl addTarget:self action:@selector(reloadRecords) forControlEvents:UIControlEventValueChanged];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reloadRecords) name:DY778RecallChangedNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reloadRecords) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reloadRecords) name:DY778AccountScopeChangedNotification object:nil];
 }
 - (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; DY778StyleController(self); [self reloadRecords]; }
 - (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
@@ -2254,7 +2274,7 @@ void DY778InstallRecallHooks(void) {
     [DY778RecallStore shared];
     DY778RefreshRecallPolicy();
     static dispatch_once_t observerOnce; dispatch_once(&observerOnce, ^{
-        for (NSNotificationName name in @[DY778PreferencesChangedNotification, DY778RecallChangedNotification, UIApplicationDidBecomeActiveNotification])
+        for (NSNotificationName name in @[DY778PreferencesChangedNotification, DY778RecallChangedNotification, UIApplicationDidBecomeActiveNotification, DY778AccountScopeChangedNotification])
             [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(__unused NSNotification *note) { DY778RefreshRecallPolicy(); }];
     });
     DY778RecordHook(@"撤回记录 · 消息身份", DY778RecallHookChecked(NSClassFromString(@"AWEIMMessageViewModel"), @"setupWithMessage:", (IMP)DY778VMSetupHook, (IMP *)&DY778OriginalVMSetup, 3, 'v', '@'));

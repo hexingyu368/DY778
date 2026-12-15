@@ -18,5 +18,4 @@ packages/ export-ignore
 dist/ export-ignore
 scripts/ export-ignore
 tests/ export-ignore
-docs/ export-ignore
 BUILD.md export-ignore

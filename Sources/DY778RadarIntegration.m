@@ -1,5 +1,45 @@
 #import "DY778Enhancements.h"
 #import "DY778RadarUI.h"
+#import "DY778AccountScope.h"
+
+static NSMutableArray<NSDictionary *> *DY778RadarDeferredNoticeEvents;
+static BOOL DY778RadarNoticeScheduled;
+static NSUInteger DY778RadarNoticeGeneration;
+static NSString *DY778RadarNoticeAccount;
+
+static void DY778RadarClearPendingNotice(void) {
+    DY778RadarNoticeGeneration++; DY778RadarNoticeScheduled = NO;
+    [DY778RadarDeferredNoticeEvents removeAllObjects]; DY778RadarNoticeAccount = nil;
+    DY778RadarDismissNotice();
+}
+static BOOL DY778RadarNoticeEnabled(void) {
+    return DY778RadarStore.shared.accountID.length && [DY778RadarStore.shared.options[@"enabled"] boolValue] &&
+        [DY778RadarStore.shared.options[@"alerts"] boolValue] &&
+        [DY778RadarNoticeAccount isEqual:DY778RadarStore.shared.accountID] &&
+        [DY778RadarNoticeAccount isEqual:DY778AccountScopeCurrentID()];
+}
+
+static void DY778RadarScheduleNotice(void) {
+    if (DY778RadarNoticeScheduled || !DY778RadarDeferredNoticeEvents.count) return;
+    if (!DY778RadarNoticeEnabled()) { DY778RadarClearPendingNotice(); return; }
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    DY778RadarNoticeScheduled = YES;
+
+    NSUInteger generation = DY778RadarNoticeGeneration;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (generation != DY778RadarNoticeGeneration) return;
+        DY778RadarNoticeScheduled = NO;
+        if (!DY778RadarNoticeEnabled()) { DY778RadarClearPendingNotice(); return; }
+        if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+        if (!DY778RadarActiveWindow()) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (generation == DY778RadarNoticeGeneration) DY778RadarScheduleNotice(); });
+            return;
+        }
+        NSArray *events = [DY778RadarDeferredNoticeEvents copy];
+        [DY778RadarDeferredNoticeEvents removeAllObjects];
+        DY778RadarShowNotice(events);
+    });
+}
 
 @protocol DY778RadarChatItem <NSObject>
 - (instancetype)initWithIdentifier:(NSString *)identifier;
@@ -47,16 +87,36 @@ void DY778RadarAppendChatItem(id provider, NSMutableArray *items) {
     if (toggle && DY778Write(toggle, @"manualSwitchChanged", changed)) [items addObject:toggle];
 }
 void DY778InstallRadar(void) {
-    [DY778RadarMonitor.shared start];
+    if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ DY778InstallRadar(); }); return; }
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        DY778RadarDeferredNoticeEvents = [NSMutableArray array];
         [NSNotificationCenter.defaultCenter addObserverForName:DY778RadarMonitorAlert object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
-            DY778RadarShowNotice(note.object);
+            NSString *account = DY778RadarStore.shared.accountID;
+            NSUInteger generation = DY778RadarNoticeGeneration;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (generation != DY778RadarNoticeGeneration || ![account isEqual:DY778RadarStore.shared.accountID] || ![account isEqual:DY778AccountScopeCurrentID()]) return;
+                DY778RadarNoticeAccount = account;
+                if ([note.object isKindOfClass:NSArray.class]) [DY778RadarDeferredNoticeEvents addObjectsFromArray:note.object];
+                if (DY778RadarDeferredNoticeEvents.count > 100) [DY778RadarDeferredNoticeEvents removeObjectsInRange:NSMakeRange(0, DY778RadarDeferredNoticeEvents.count - 100)];
+                DY778RadarScheduleNotice();
+            });
+        }];
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            dispatch_async(dispatch_get_main_queue(), ^{ DY778RadarScheduleNotice(); });
+        }];
+        for (NSString *name in @[DY778AccountScopeChangedNotification, UIApplicationWillResignActiveNotification])
+            [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {
+                DY778RadarClearPendingNotice();
+            }];
+        [NSNotificationCenter.defaultCenter addObserverForName:DY778RadarStoreChanged object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {
+            if (![DY778RadarStore.shared.options[@"enabled"] boolValue] || ![DY778RadarStore.shared.options[@"alerts"] boolValue]) DY778RadarClearPendingNotice();
         }];
         [NSNotificationCenter.defaultCenter addObserverForName:DY778PreferencesChangedNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {
             [NSNotificationCenter.defaultCenter postNotificationName:DY778RadarThemeChanged object:nil];
         }];
     });
+    [DY778RadarMonitor.shared start];
 }
 void DY778ResetEnhancementSettings(void) {
     [DY778RadarMonitor.shared synchronizeAccount];

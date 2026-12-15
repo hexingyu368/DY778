@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 30
     env:
       THEOS_REVISION: 88506b2c22e9e07dd4ed055f23c9e398a117a2c7
@@ -47,19 +47,21 @@ jobs:
       - name: Build package
         run: |
           set -euo pipefail
-          build_time=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M')
+          build_time=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')
           build_dir="$RUNNER_TEMP/dy778-build"
           mkdir -p "$build_dir"
           cp Makefile control DY778.plist "$build_dir/"
           cp -R Sources "$build_dir/Sources"
-          make -C "$build_dir" package FINALPACKAGE=1 DY778_BUILD_TIME="$build_time" -j"$(sysctl -n hw.ncpu)"
+          cp -R layout "$build_dir/layout"
+          version=$(awk -F': *' '$1 == "Version" { gsub(/\r/, "", $2); print $2; exit }' "$build_dir/control")
+          make_version=$(awk '$1 == "PACKAGE_VERSION" && $2 == "=" { gsub(/\r/, "", $3); print $3; exit }' "$build_dir/Makefile")
+          [[ "$version" =~ ^[0-9]+\.[0-9]+-[0-9]+$ && "$version" == "$make_version" ]]
+          make -C "$build_dir" package DY778_BUILD_TIME="$build_time" -j"$(sysctl -n hw.ncpu)"
           shopt -s nullglob
           deb_files=("$build_dir"/packages/*.deb)
           test "${#deb_files[@]}" -eq 1
-          version=$(awk -F': ' '$1 == "Version" { print $2; exit }' control)
-          test "$version" = "1.0-3"
-          mkdir -p dist
-          cp "${deb_files[0]}" "dist/DY778-${version}-rootless.deb"
+          mkdir -p packages
+          cp "${deb_files[0]}" "packages/DY778-${version}-rootless.deb"
           extract_dir="$RUNNER_TEMP/dy778-package"
           mkdir -p "$extract_dir"
           archive=$(ar -t "${deb_files[0]}" | awk '/^data[.]tar/ { print; exit }')
@@ -68,12 +70,12 @@ jobs:
           dylib="$extract_dir/var/jb/Library/MobileSubstrate/DynamicLibraries/DY778.dylib"
           test -f "$dylib"
           test "$(lipo -archs "$dylib")" = "arm64"
-          cp "$dylib" dist/DY778.dylib
+          cp "$dylib" packages/DY778.dylib
 
       - uses: actions/upload-artifact@v4
         with:
           name: DY778-rootless
           path: |
-            dist/*.deb
-            dist/DY778.dylib
+            packages/*.deb
+            packages/DY778.dylib
           if-no-files-found: error

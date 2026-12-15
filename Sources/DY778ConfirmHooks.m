@@ -1,6 +1,8 @@
 #import "DY778ConfirmCore.h"
 
 #import "DY778ConfirmPrompt.h"
+#import "DY778LiveTools.h"
+#import "DY778SuperLuckyFollowScope.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <mach-o/dyld.h>
@@ -84,6 +86,37 @@ static id DY778ConfirmBox(id object) {
 static id DY778ConfirmArg(NSArray *arguments, NSInteger index) {
     if (index < 0 || index >= (NSInteger)arguments.count) return nil;
     return arguments[index] == NSNull.null ? nil : arguments[index];
+}
+
+static BOOL DY778ConfirmObjectIsLiveAudience(id object) {
+    Class audienceClass = NSClassFromString(@"AWELiveAudienceViewController");
+    if (!audienceClass || !object) return NO;
+    id current = object;
+    for (NSUInteger depth = 0; current && depth < 24; depth++) {
+        if ([current isKindOfClass:audienceClass]) return YES;
+        id next = nil;
+        if ([current isKindOfClass:UIView.class]) {
+            UIView *view = current;
+            next = view.superview ?: view.nextResponder;
+        } else if ([current isKindOfClass:UIViewController.class]) {
+            UIViewController *controller = current;
+            next = controller.parentViewController ?: controller.presentingViewController;
+        } else if ([current respondsToSelector:@selector(nextResponder)]) {
+            next = [current nextResponder];
+        }
+        if (next == current) break;
+        current = next;
+    }
+    return NO;
+}
+
+static BOOL DY778ConfirmIsLiveHook(const DY778ConfirmHook *hook, id owner) {
+    if (!hook || !hook->className) return NO;
+    if (strncmp(hook->className, "IESLive", 7) == 0 ||
+        strncmp(hook->className, "HTSLive", 7) == 0 ||
+        strncmp(hook->className, "AWELive", 7) == 0) return YES;
+    id ownerView = DY778ConfirmRead(owner, @"view");
+    return DY778ConfirmObjectIsLiveAudience(owner) || DY778ConfirmObjectIsLiveAudience(ownerView);
 }
 
 struct DY778ConfirmBlockLayout {
@@ -205,6 +238,10 @@ static dispatch_block_t DY778ConfirmUnfollowOperation(const DY778ConfirmHook *ho
 
 static void DY778ConfirmGate(const DY778ConfirmHook *hook, id owner, NSArray *arguments, dispatch_block_t operation) {
     id subject = DY778ConfirmArg(arguments, hook->subject);
+    if (DY778LiveToolsStealthActive() && DY778ConfirmIsLiveHook(hook, owner)) {
+        DY778LiveToolsGuardAuthenticatedAction(@"互动");
+        return;
+    }
     if (!DY778ConfirmEnabled(hook->action)) {
         operation();
         return;

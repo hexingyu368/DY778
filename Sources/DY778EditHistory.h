@@ -2,6 +2,7 @@
 FOUNDATION_EXPORT NSNotificationName const DY778EditHistoryChangedNotification;
 FOUNDATION_EXPORT NSNotificationName const DY778EditDetectedNotification;
 FOUNDATION_EXPORT void DY778InstallEditHistory(void);
+FOUNDATION_EXPORT void DY778EditWithBackupRead(void (^action)(void));
 FOUNDATION_EXPORT void DY778ObserveEditedMessage(id message, NSDictionary *content, NSDictionary *editInfo);
 FOUNDATION_EXPORT void DY778ObserveEditContext(id viewModel);
 FOUNDATION_EXPORT NSDictionary *DY778EditInfoSnapshot(id info);

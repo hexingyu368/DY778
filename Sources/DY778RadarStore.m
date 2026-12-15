@@ -74,7 +74,18 @@ static BOOL DY778RadarValidRecord(id value) {
     return YES;
 }
 
+BOOL DY778RadarBackupDocumentValid(id object,NSString *filename) {
+    if (![object isKindOfClass:NSDictionary.class] || ![object[@"schema"] isEqual:@1] || !DY778RadarIdentifier(object[@"account"]) ||
+        ![filename isEqual:[NSString stringWithFormat:@"account-%@.json",object[@"account"]]] || ![object[@"targets"] isKindOfClass:NSArray.class] ||
+        ![object[@"records"] isKindOfClass:NSArray.class] || ![object[@"options"] isKindOfClass:NSDictionary.class] || [object[@"targets"] count]>20 || [object[@"records"] count]>1000) return NO;
+    for (id target in object[@"targets"]) if (!DY778RadarValidTarget(target)) return NO;
+    for (id record in object[@"records"]) if (!DY778RadarValidRecord(record)) return NO;
+    for (id value in [object[@"options"] allValues]) if (![value isKindOfClass:NSNumber.class]) return NO;
+    return YES;
+}
 @implementation DY778RadarStore
+- (void)performBackupRead:(void (^)(void))action { if(action) dispatch_sync(self.writer,action); }
+
 + (instancetype)shared {
     static DY778RadarStore *store; static dispatch_once_t once;
     dispatch_once(&once, ^{

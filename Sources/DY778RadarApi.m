@@ -1,4 +1,5 @@
 #import "DY778RadarApi.h"
+#import "DY778AccountScope.h"
 @protocol DY778RadarHostListInitializer <NSObject>
 - (instancetype)initWithUserID:(NSString *)uid;
 @end
@@ -32,26 +33,6 @@ static NSString *DY778RadarNativeURL(id raw, NSString *fallbackPath) {
 static NSDictionary *DY778RadarPayload(id value) {
     if (![value isKindOfClass:NSDictionary.class]) return nil;
     return [value[@"data"] isKindOfClass:NSDictionary.class] ? value[@"data"] : value;
-}
-static BOOL DY778RadarHandleMatches(NSDictionary *profile, NSString *handle) {
-    NSString *actual = DY778RadarString(profile[@"handle"]);
-    return actual.length && [actual caseInsensitiveCompare:handle] == NSOrderedSame;
-}
-// 搜索结果可能是 userInfo 模型或字典包装。
-static void DY778RadarSearchMatches(id object, NSString *handle, NSMutableDictionary *matches, NSUInteger depth, NSUInteger *budget, NSUInteger *recognized) {
-    if (!object || depth > 7 || !*budget) return;
-    (*budget)--;
-    if ([object isKindOfClass:NSArray.class]) {
-        for (id item in object) { if (!*budget) break; DY778RadarSearchMatches(item, handle, matches, depth + 1, budget, recognized); }
-        return;
-    }
-    NSDictionary *profile = DY778RadarProfile(object);
-    if (profile) (*recognized)++;
-    if (profile && DY778RadarHandleMatches(profile, handle)) matches[profile[@"uid"]] = profile;
-    for (NSString *key in @[@"user_list", @"users", @"user_info", @"userInfo", @"user", @"data", @"items"]) {
-        if (!*budget) break;
-        DY778RadarSearchMatches(DY778RadarRead(object, key), handle, matches, depth + 1, budget, recognized);
-    }
 }
 static id DY778RadarContactDatabase(void) {
     Class cls = NSClassFromString(@"AWEIMUserDBManager");
@@ -102,19 +83,26 @@ static NSDictionary *DY778RadarContactPage(NSArray *contacts, NSString *account)
 static void DY778RadarLoadContacts(NSString *owner, DY778RadarReply completion) {
     [DY778RadarNetwork.shared perform:@"AWEIMUserDBManager.localContactList" owner:owner start:^dispatch_block_t(DY778RadarReply reply, DY778RadarIsCurrent current) {
         id database = DY778RadarContactDatabase();
-        if (!database) { reply(nil, DY778RadarError(503, @"当前抖音版本的联系人服务不可用，请复制诊断。")); return nil; }
+        if (!database) { reply(nil, DY778RadarError(503, @"当前抖音版本的联系人服务不可用。")); return nil; }
         NSString *account = DY778RadarCurrentAccount();
+        NSUInteger accountGeneration = DY778AccountScopeGeneration();
+        BOOL (^ownerMatches)(void) = ^BOOL {
+            NSString *databaseOwner = DY778RadarString(DY778RadarRead(database, @"currentDataBaseUid"));
+            return databaseOwner.length && [databaseOwner isEqual:account] && DY778AccountScopeMatches(account,accountGeneration);
+        };
+        if (!ownerMatches()) { reply(nil, DY778RadarError(-999, @"联系人仍在切换账号，请稍后刷新。")); return nil; }
         // 联系人回调只接受一个数组参数。
         void (^finishRead)(id) = ^(id raw) {
             NSArray *snapshot = [raw isKindOfClass:NSArray.class] ? [raw copy] : nil;
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                if (!ownerMatches()) { reply(nil, DY778RadarError(-999, @"联系人读取已暂停。")); return; }
                 NSArray *contacts = snapshot.count ? snapshot : (DY778RadarFollowedContacts(database) ?: snapshot);
-                NSDictionary *page = contacts ? DY778RadarContactPage(contacts, account) : nil;
+                NSDictionary *page = contacts && ownerMatches() ? DY778RadarContactPage(contacts, account) : nil;
                 reply(page, page ? nil : DY778RadarError(502, @"联系人尚未就绪，可先打开抖音消息页，再返回刷新。"));
             });
         };
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            NSArray *local = DY778RadarLocalContacts(database);
+            NSArray *local = ownerMatches() ? DY778RadarLocalContacts(database) : nil;
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (!current()) { reply(nil, DY778RadarError(-999, @"联系人读取已暂停。")); return; }
                 if (local.count) { finishRead(local); return; }
@@ -132,79 +120,196 @@ static void DY778RadarLoadContacts(NSString *owner, DY778RadarReply completion) 
         return nil;
     } completion:completion];
 }
-@implementation DY778RadarApi
-+ (void)profile:(NSDictionary *)target owner:(NSString *)owner completion:(DY778RadarReply)completion {
-    if (!DY778RadarIdentifier(target[@"uid"])) { completion(nil, DY778RadarError(400, @"账号标识无效，请重新添加。")); return; }
-    NSMutableDictionary *params = [@{@"user_id": target[@"uid"], @"source": @"other_profile"} mutableCopy];
-    if (DY778RadarString(target[@"secUID"]).length) params[@"sec_user_id"] = target[@"secUID"];
+
+@interface DY778RadarLinkResolver : NSObject <NSURLSessionDataDelegate>
+@property(nonatomic, copy) DY778RadarReply completion;
+@property(nonatomic, copy) DY778RadarIsCurrent current;
+@property(nonatomic, strong) NSURLSession *session;
+@property(nonatomic, strong) NSURLSessionDataTask *task;
+@property(nonatomic) NSUInteger redirects;
+- (void)open:(NSURL *)url current:(DY778RadarIsCurrent)current completion:(DY778RadarReply)completion;
+- (void)cancel;
+@end
+@implementation DY778RadarLinkResolver
+- (void)open:(NSURL *)url current:(DY778RadarIsCurrent)current completion:(DY778RadarReply)completion {
+    self.completion = completion; self.current = current;
+    if (!current() || !DY778RadarLookupURLAllowed(url)) { [self finish:nil error:DY778RadarError(-999, @"链接解析已暂停。")]; return; }
+    NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    config.timeoutIntervalForRequest = 12; config.timeoutIntervalForResource = 14;
+    config.HTTPCookieStorage = nil; config.HTTPShouldSetCookies = NO; config.URLCache = nil;
+    config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    self.session = [NSURLSession sessionWithConfiguration:config delegate:self delegateQueue:NSOperationQueue.mainQueue];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    request.HTTPShouldHandleCookies = NO;
+    [request setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148" forHTTPHeaderField:@"User-Agent"];
+    self.task = [self.session dataTaskWithRequest:request]; [self.task resume];
+}
+- (void)finish:(NSDictionary *)target error:(NSError *)error {
+    DY778RadarReply callback = self.completion;
+    if (self.current && !self.current()) { target = nil; error = DY778RadarError(-999, @"链接解析已暂停。"); }
+    [self cancel]; if (callback) callback(target, error);
+}
+- (void)cancel { self.completion = nil; self.current = nil; [self.session invalidateAndCancel]; self.session = nil; self.task = nil; }
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    NSError *error; NSDictionary *target = DY778RadarLookupURLTarget(request.URL, &error);
+    if (!self.completion || !self.current || !self.current()) { completionHandler(nil); [self finish:nil error:DY778RadarError(-999, @"链接解析已暂停。")]; return; }
+    if (!target || ++self.redirects > 8) { completionHandler(nil); [self finish:nil error:error ?: DY778RadarError(400, @"分享链接跳转过多，请重新复制主页链接。")]; return; }
+    if (target.count) { completionHandler(nil); [self finish:target error:nil]; return; }
+
+    NSMutableURLRequest *next = [NSMutableURLRequest requestWithURL:request.URL]; next.HTTPShouldHandleCookies = NO;
+    [next setValue:[request valueForHTTPHeaderField:@"User-Agent"] forHTTPHeaderField:@"User-Agent"];
+    completionHandler(next);
+}
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    completionHandler(NSURLSessionResponseCancel);
+    NSInteger code = [response isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)response statusCode] : 0;
+    NSError *error; NSDictionary *target = DY778RadarLookupURLTarget(response.URL, &error);
+    if (code < 200 || code >= 400) error = DY778RadarError(code ?: 502, @"分享链接暂不可用，请检查链接后重试。");
+    if (!error && !target.count) error = DY778RadarError(404, @"链接未返回用户标识，请从对方主页重新复制分享链接。");
+    [self finish:error ? nil : target error:error];
+}
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    if (self.completion) [self finish:nil error:error ?: DY778RadarError(502, @"无法展开主页分享链接。")];
+}
+@end
+
+static void DY778RadarFetchProfile(NSDictionary *target, NSString *handle, NSString *owner, DY778RadarReply completion) {
+    NSString *uid = DY778RadarString(target[@"uid"]), *secUID = DY778RadarString(target[@"secUID"]);
+    if ((!uid.length && !secUID.length) || (uid.length && (!DY778RadarIdentifier(uid) || [uid isEqual:@"0"])) ||
+        (secUID.length && !DY778RadarLookupSecUIDValid(secUID))) {
+        completion(nil, DY778RadarError(400, @"用户标识无效，请重新输入。")); return;
+    }
+    NSMutableDictionary *params = [@{@"source": @"other_profile"} mutableCopy];
+    if (uid.length) params[@"user_id"] = uid;
+    if (secUID.length) params[@"sec_user_id"] = secUID;
     [DY778RadarNetwork.shared get:DY778RadarApiURL(@"/aweme/v1/user/profile/other/") parameters:params owner:owner completion:^(id value, NSError *error) {
-        NSDictionary *profile = error ? nil : DY778RadarProfile(DY778RadarPayload(value));
-        if (!error && (!profile || ![profile[@"uid"] isEqual:target[@"uid"]])) error = DY778RadarError(502, @"资料返回不完整，本次数值已忽略。");
-        if (!error && !DY778RadarString(profile[@"secUID"]).length && DY778RadarString(target[@"secUID"]).length) {
-            NSMutableDictionary *merged = [profile mutableCopy]; merged[@"secUID"] = target[@"secUID"]; profile = merged;
-        }
+        NSDictionary *profile = error ? nil : DY778RadarLookupVerify(value, target, handle, &error);
         completion(profile, error);
     }];
 }
-+ (void)resolveHandle:(NSString *)handle owner:(NSString *)owner completion:(DY778RadarReply)completion {
-    NSString *clean = [handle stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if ([clean hasPrefix:@"@"]) clean = [clean substringFromIndex:1];
-    if (!clean.length || clean.length > 64 || [clean rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound) {
-        completion(nil, DY778RadarError(400, @"请输入主页显示的完整抖音号，不是昵称。")); return;
-    }
-    DY778RadarLoadContacts(owner, ^(id page, NSError *error) {
-        if (error.code == NSURLErrorCancelled || error.code == 401) { completion(nil, error); return; }
-        NSMutableDictionary *matches = [NSMutableDictionary dictionary];
-        for (NSDictionary *profile in page[@"contacts"]) if (DY778RadarHandleMatches(profile, clean)) matches[profile[@"uid"]] = profile;
-        if (matches.count == 1) { completion(matches.allValues.firstObject, nil); return; }
-        id manager;
-        @try { manager = [NSClassFromString(@"AWESearchUserManager") new]; } @catch (__unused NSException *exception) { }
-        [self searchHandle:clean manager:manager page:0 owner:owner completion:completion];
-    });
+
+@interface DY778RadarLookupRequest : NSObject
+@property(nonatomic, copy) NSString *account;
+@property(nonatomic) NSUInteger accountGeneration;
+@property(nonatomic, copy) NSString *owner;
+@property(nonatomic, copy) NSString *handle;
+@property(nonatomic, copy) NSString *searchID;
+@property(nonatomic, copy) DY778RadarReply completion;
+@property(nonatomic, strong) id manager;
+@property(nonatomic) NSUInteger recognized;
+@property(nonatomic) BOOL finished;
+- (BOOL)current;
+- (void)finish:(id)value error:(NSError *)error;
+- (void)profile:(NSDictionary *)target;
+- (void)nativePage:(NSUInteger)page;
+- (void)rawPage:(NSUInteger)page cursor:(NSNumber *)cursor;
+- (void)link:(NSURL *)url;
+@end
+@implementation DY778RadarLookupRequest
+- (BOOL)current {
+    return !self.finished && UIApplication.sharedApplication.applicationState == UIApplicationStateActive && DY778AccountScopeMatches(self.account, self.accountGeneration);
 }
-+ (void)searchHandle:(NSString *)handle manager:(id)manager page:(NSUInteger)page owner:(NSString *)owner completion:(DY778RadarReply)completion {
-    NSNumber *previousCursor = DY778RadarCount(DY778RadarRead(manager, @"cursor")) ?: @0;
-    [DY778RadarNetwork.shared perform:@"AWESearchUserManager.fetchUsersWithKeyword" owner:owner start:^dispatch_block_t(DY778RadarReply reply, DY778RadarIsCurrent current) {
-        NSString *selector = @"fetchUsersWithKeyword:cursor:isPullToRefresh:completion:";
-        BOOL compatible = DY778RadarHasMethod(manager, selector, "v", "@@B@") || DY778RadarHasMethod(manager, selector, "v", "@@c@");
-        if (!compatible) { reply(nil, DY778RadarError(503, @"当前版本的抖音用户搜索入口不可用，请复制诊断。")); return nil; }
+- (void)finish:(id)value error:(NSError *)error {
+    if (self.finished) return;
+    if (![self current]) { value = nil; error = DY778RadarError(-999, @"账号或前台状态已变化，请重新查找。"); }
+    self.finished = YES; self.manager = nil;
+    DY778RadarReply completion = self.completion; self.completion = nil;
+    if (completion) completion(error ? nil : value, error);
+}
+- (void)profile:(NSDictionary *)target {
+    if (![self current]) { [self finish:nil error:nil]; return; }
+    DY778RadarFetchProfile(target, self.handle, self.owner, ^(id value, NSError *error) { [self finish:value error:error]; });
+}
+- (void)link:(NSURL *)url {
+    if (![self current]) { [self finish:nil error:nil]; return; }
+    [DY778RadarNetwork.shared perform:@"DY778Radar.homepageRedirect" owner:self.owner start:^dispatch_block_t(DY778RadarReply reply, DY778RadarIsCurrent current) {
+        DY778RadarLinkResolver *resolver = [DY778RadarLinkResolver new];
+        [resolver open:url current:current completion:reply];
+        return ^{ [resolver cancel]; };
+    } completion:^(id target, NSError *error) {
+        if (error || ![self current]) { [self finish:nil error:error]; return; }
+        [self profile:target];
+    }];
+}
+- (void)nativePage:(NSUInteger)page {
+    if (![self current]) { [self finish:nil error:nil]; return; }
+    id manager = self.manager; NSString *selector = @"fetchUsersWithKeyword:cursor:isPullToRefresh:completion:";
+    if (!(DY778RadarHasMethod(manager, selector, "v", "@@B@") || DY778RadarHasMethod(manager, selector, "v", "@@c@"))) { [self rawPage:0 cursor:@0]; return; }
+    NSNumber *cursor = DY778RadarCount(DY778RadarRead(manager, @"cursor")) ?: @0;
+    [DY778RadarNetwork.shared perform:@"AWESearchUserManager.fetchUsersWithKeyword" owner:self.owner start:^dispatch_block_t(DY778RadarReply reply, DY778RadarIsCurrent current) {
         if (!page) {
             DY778RadarSet(manager, @"count", @20); DY778RadarSet(manager, @"cursor", @0);
             DY778RadarSet(manager, @"searchSource", @"normal_search"); DY778RadarSet(manager, @"initialSearchSource", @"normal_search");
         }
         __weak id weakManager = manager;
-        // 取数返回 (NSArray *, NSError *)；userArray 里是布局模型。
-        void (^ready)(NSArray *, NSError *) = ^(NSArray *users, NSError *error) {
-            NSArray *snapshot = [users isKindOfClass:NSArray.class] ? [users copy] : nil;
+
+        void (^ready)(id, id) = ^(id users, id rawError) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (!current()) { reply(nil, DY778RadarError(-999, @"用户搜索已暂停。")); return; }
+                if (!current() || ![self current]) { reply(nil, DY778RadarError(-999, @"用户搜索已暂停。")); return; }
+                NSError *error = [rawError isKindOfClass:NSError.class] ? rawError : rawError ? DY778RadarError(502, @"抖音搜索回调格式不可识别。") : nil;
                 if (error) { reply(nil, error); return; }
-                if (!snapshot) { reply(nil, DY778RadarError(502, @"抖音搜索返回的用户资料格式不可识别，请复制诊断。")); return; }
-                NSMutableDictionary *matches = [NSMutableDictionary dictionary]; NSUInteger budget = 800, recognized = 0;
-                DY778RadarSearchMatches(snapshot, handle, matches, 0, &budget, &recognized);
-                if (matches.count > 1) { reply(nil, DY778RadarError(409, @"返回多个同号结果，请核对完整抖音号。")); return; }
-                NSDictionary *profile = matches.allValues.firstObject;
                 id live = weakManager;
-                reply(@{@"profile": profile ?: @{}, @"count": @(recognized), @"rawCount": @(snapshot.count),
-                    @"more": @([DY778RadarRead(live, @"hasMore") boolValue]), @"cursor": DY778RadarCount(DY778RadarRead(live, @"cursor")) ?: @0}, nil);
+                NSDictionary *parsed = DY778RadarLookupSearchPage(@{@"users":users ?: @[], @"userArray":DY778RadarRead(live, @"userArray") ?: @[]}, self.handle, &error);
+                if (error) { reply(nil, error); return; }
+                NSMutableDictionary *result = [parsed mutableCopy];
+                result[@"more"] = @([DY778RadarRead(live, @"hasMore") boolValue]);
+                result[@"cursor"] = DY778RadarCount(DY778RadarRead(live, @"cursor")) ?: @0;
+                reply(result, nil);
             });
         };
-        DY778RadarCall(manager, selector, @[handle, previousCursor, @(page == 0), ready]);
+        DY778RadarCall(manager, selector, @[self.handle, cursor, @(page == 0), ready]);
         return ^{ DY778RadarCall(DY778RadarRead(manager, @"task"), @"cancel", @[]); };
     } completion:^(id result, NSError *error) {
-        if (error) { completion(nil, error); return; }
-        NSDictionary *profile = result[@"profile"];
-        if (DY778RadarIdentifier(profile[@"uid"])) { completion(profile, nil); return; }
-        if (page < 2 && [result[@"more"] boolValue] && [result[@"cursor"] longLongValue] > previousCursor.longLongValue) {
-            [self searchHandle:handle manager:manager page:page + 1 owner:owner completion:completion]; return;
+        if (![self current]) { [self finish:nil error:error]; return; }
+        if (error) {
+            if (DY778RadarLookupNativeFailureRecoverable(error)) [self rawPage:0 cursor:@0];
+            else [self finish:nil error:error];
+            return;
         }
-        // 空回调无法区分「无此用户」与「搜索失败」。
-        NSError *failure = DY778RadarError([result[@"count"] unsignedIntegerValue] ? 404 : 502,
-            [result[@"count"] unsignedIntegerValue] ? @"搜索结果中未匹配到完整抖音号，请从对方主页复制后重试。" :
-            @"抖音用户搜索暂未返回可核对的账号，请确认抖音搜索可用后重试。也可以复制诊断反馈。" );
-        NSMutableDictionary *info = [failure.userInfo mutableCopy]; info[@"DY778RadarEndpoint"] = @"AWESearchUserManager.fetchUsersWithKeyword.result";
-        completion(nil, [NSError errorWithDomain:failure.domain code:failure.code userInfo:info]);
+        self.recognized += [result[@"count"] unsignedIntegerValue];
+        NSDictionary *profile = result[@"profile"];
+        if (DY778RadarIdentifier(profile[@"uid"])) { [self profile:profile]; return; }
+        if (page < 2 && [result[@"more"] boolValue] && [result[@"cursor"] longLongValue] > cursor.longLongValue) { [self nativePage:page + 1]; return; }
+        [self rawPage:0 cursor:@0];
     }];
+}
+- (void)rawPage:(NSUInteger)page cursor:(NSNumber *)cursor {
+    if (![self current]) { [self finish:nil error:nil]; return; }
+    NSDictionary *params = DY778RadarLookupCachalotParameters(self.handle, cursor, self.searchID);
+    NSString *url = DY778RadarApiURL(DY778RadarLookupCachalotPath);
+    [DY778RadarNetwork.shared get:url parameters:params owner:self.owner completion:^(id value, NSError *error) {
+        if (error || ![self current]) { [self finish:nil error:error]; return; }
+        NSDictionary *parsed = DY778RadarLookupSearchPage(value, self.handle, &error);
+        if (error) { [self finish:nil error:error]; return; }
+        self.recognized += [parsed[@"count"] unsignedIntegerValue];
+        NSDictionary *profile = parsed[@"profile"];
+        if (DY778RadarIdentifier(profile[@"uid"])) { [self profile:profile]; return; }
+        NSDictionary *pagination = DY778RadarLookupPagination(value); NSNumber *next = pagination[@"cursor"];
+        if ([pagination[@"searchID"] length]) self.searchID = pagination[@"searchID"];
+        if (page < 2 && [pagination[@"more"] boolValue] && next.longLongValue > cursor.longLongValue) { [self rawPage:page + 1 cursor:next]; return; }
+        [self finish:nil error:DY778RadarError(self.recognized ? 404 : 502, self.recognized ? @"搜索结果中未匹配到完整抖音号，可改用用户 UID 或主页分享链接。" : @"抖音搜索暂未返回可核对的用户资料，可改用用户 UID 或主页分享链接。")];
+    }];
+}
+@end
+@implementation DY778RadarApi
++ (void)profile:(NSDictionary *)target owner:(NSString *)owner completion:(DY778RadarReply)completion {
+    DY778RadarFetchProfile(target, nil, owner, completion);
+}
++ (void)resolveHandle:(NSString *)handle owner:(NSString *)owner completion:(DY778RadarReply)completion {
+    [self resolveInput:handle mode:DY778RadarLookupHandle owner:owner completion:completion];
+}
++ (void)resolveInput:(NSString *)input mode:(DY778RadarLookupMode)mode owner:(NSString *)owner completion:(DY778RadarReply)completion {
+    DY778RadarLookupRequest *request = [DY778RadarLookupRequest new];
+    request.account = DY778RadarCurrentAccount(); request.accountGeneration = DY778AccountScopeGeneration();
+    request.owner = owner; request.completion = completion;
+    NSError *error; NSDictionary *parsed = DY778RadarLookupParse(input, mode, &error);
+    if (!parsed || ![request current]) { [request finish:nil error:error]; return; }
+    if (mode == DY778RadarLookupHandle) {
+        request.handle = parsed[@"handle"];
+        @try { request.manager = [NSClassFromString(@"AWESearchUserManager") new]; } @catch (__unused NSException *exception) { }
+        [request nativePage:0];
+    } else if (parsed[@"uid"] || parsed[@"secUID"]) [request profile:parsed];
+    else [request link:[NSURL URLWithString:parsed[@"url"]]];
 }
 + (void)friendsForOwner:(NSString *)owner completion:(DY778RadarReply)completion {
     DY778RadarLoadContacts(owner, ^(id page, NSError *error) { completion(error ? nil : page[@"users"], error); });

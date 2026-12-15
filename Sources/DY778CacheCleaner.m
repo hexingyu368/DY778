@@ -102,9 +102,11 @@ static NSArray<NSString *> *DY778CachePluginNames(void) {
     return names.allObjects;
 }
 static BOOL DY778CacheIsPluginConfiguration(NSString *relative, NSArray<NSString *> *names) {
-    const char *plugins[names.count ?: 1];
-    for (NSUInteger index = 0; index < names.count; index++) plugins[index] = names[index].UTF8String;
-    return DY778CachePluginConfiguration(relative.UTF8String, plugins, names.count);
+    NSArray<NSString *> *snapshot = [names copy];
+    const NSUInteger count = snapshot.count;
+    const char *plugins[count ?: 1];
+    for (NSUInteger index = 0; index < count; index++) plugins[index] = snapshot[index].UTF8String;
+    return DY778CachePluginConfiguration(relative.UTF8String, plugins, count);
 }
 static NSString *DY778CacheIdentity(struct stat st) { return [NSString stringWithFormat:@"%llu:%llu", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino]; }
 static NSArray<DY778CacheRoot *> *DY778CacheRoots(BOOL *incomplete) {

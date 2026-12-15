@@ -17,6 +17,12 @@ NSURL *DY778ArchiveDirectory(NSString *component) {
 }
 NSString *DY778ArchiveMediaPath(NSString *path) {
     if (![path isKindOfClass:NSString.class] || !path.length) return nil;
+    NSString *marker=@"/Library/Application Support/DY778/Recall/Media/";
+    NSRange range=[path rangeOfString:marker];
+    if(range.location!=NSNotFound){NSString *relative=[path substringFromIndex:NSMaxRange(range)];
+        for(NSString *part in [relative componentsSeparatedByString:@"/"])if(!part.length || [part isEqual:@".."] || [part isEqual:@"."])return nil;
+        return [[DY778ArchiveDirectory(@"Recall") URLByAppendingPathComponent:[@"Media/" stringByAppendingString:relative]] path];
+    }
     return path;
 }
 NSUserDefaults *DY778CreatePreferences(void) {

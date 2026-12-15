@@ -1,12 +1,18 @@
 #import "DY778FansWeb.h"
 #import "DY778FansPrivate.h"
 #import "DY778FansSigner.h"
+#import "DY778WebSignature.h"
 #import <JavaScriptCore/JavaScriptCore.h>
 
+NSString *DY778WebQuerySignature(NSString *query, NSString *userAgent) {
+    JSContext *context = [JSContext new]; [context evaluateScript:DY778FansSignerSource()];
+    JSValue *value = [context[DY778FansPrivate(DY778FansSignatureFunction)] callWithArguments:@[query,userAgent]];
+    return !context.exception && value.isString ? value.toString : nil;
+}
 static NSString *const DY778FansWebUA = @"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
 static NSString *DY778FansWebCookie(void) {
     NSMutableDictionary *values = [NSMutableDictionary dictionary];
-    // 仅使用宿主应用的抖音会话 Cookie，不读磁盘或无关存储。
+
     for (NSString *origin in @[[DY778FansPrivate(DY778FansNativeOrigin) stringByAppendingString:@"/"], [DY778FansPrivate(DY778FansAppOrigin) stringByAppendingString:@"/"], [DY778FansPrivate(DY778FansWebOrigin) stringByAppendingString:@"/"], [DY778FansPrivate(DY778FansLiveOrigin) stringByAppendingString:@"/"]]) {
         for (NSHTTPCookie *cookie in [NSHTTPCookieStorage.sharedHTTPCookieStorage cookiesForURL:[NSURL URLWithString:origin]]) {
             if (cookie.expiresDate && [cookie.expiresDate timeIntervalSinceNow] <= 0) continue;
