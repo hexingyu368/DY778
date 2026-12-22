@@ -430,6 +430,15 @@ static id SLNService(UIViewController *host,NSString *room,NSString *protocolNam
             if(service && (!ownRoom.length || [ownRoom isEqual:room])) return service;
         }
     }
+    Class attacherManager=NSClassFromString(@"IESLiveDIManager");
+        if(SLNCan(attacherManager,@"objectforProtocol:withContextAtttacher:",@"@",@"@@")) {
+            @try {
+                id service=((id (*)(id,SEL,id,id))objc_msgSend)(attacherManager,
+                    NSSelectorFromString(@"objectforProtocol:withContextAtttacher:"),protocol,host);
+                NSString *ownRoom=DY778LiveContextRoomID(DY778LiveRoomValue(service,@"room"));
+                if(service && (!ownRoom.length || [ownRoom isEqual:room])) return service;
+            } @catch(__unused NSException *e) {}
+        }
     return nil;
 }
 @interface DY778SLNativeCall : NSObject
