@@ -9,7 +9,11 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
       THEOS_REVISION: 88506b2c22e9e07dd4ed055f23c9e398a117a2c7
@@ -75,7 +79,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: DY778-rootless
+          name: DY778-rootless-${{ matrix.runner }}
           path: |
             packages/*.deb
             packages/DY778.dylib
