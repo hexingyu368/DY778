@@ -430,6 +430,14 @@ static id SLNService(UIViewController *host,NSString *room,NSString *protocolNam
             if(service && (!ownRoom.length || [ownRoom isEqual:room])) return service;
         }
     }
+    for(id di in containers) {
+        for(NSString *sel in @[@"cacheObjectWithProtocol:",@"objectWithProtocol:"]) {
+            if(!SLNCan(di,sel,"@","@")) continue;
+            id service=((id (*)(id,SEL,id))objc_msgSend)(di,NSSelectorFromString(sel),protocol);
+            NSString *ownRoom=DY778LiveContextRoomID(DY778LiveRoomValue(service,@"room"));
+            if(service && (!ownRoom.length || [ownRoom isEqual:room])) return service;
+        }
+    }
     Class attacherManager=NSClassFromString(@"IESLiveDIManager");
         if(SLNCan(attacherManager,@"objectforProtocol:withContextAtttacher:",@"@",@"@@")) {
             @try {
@@ -543,9 +551,15 @@ BOOL DY778SLNativeComment(UIViewController *host,NSString *room,NSString *text,D
     id previousContext=DY778SLPushTaskContext(DY778SLNativeTaskContext(host,room,call.account));
     @try {
         id service=SLNService(host,room,@"IESLiveCommentService");
-        NSString *selector=@"sendComment:enterSource:requestSource:trackParams:completion:";
-        if(!SLNCan(service,selector,"v","@q@@@")) { [call finish:nil error:SLNError(8,@"本场评论服务尚未就绪")]; return NO; }
         id injector=DY778LiveRoomValue(service,@"injector"),store=DY778LiveRoomValue(injector,@"store");
+        id sender=nil; NSInteger path=-1;
+        for(id candidate in @[service ?: NSNull.null,injector ?: NSNull.null,store ?: NSNull.null]) {
+            if(candidate==NSNull.null) continue;
+            if(SLNCan(candidate,@"sendComment:commentContext:completion:","v","@@@")) { sender=candidate; path=0; break; }
+            if(path<0 && SLNCan(candidate,@"sendComment:enterSource:requestSource:trackParams:completion:","v","@q@@@")) { sender=candidate; path=1; }
+            else if(path<0 && SLNCan(candidate,@"sendCommentWithCommentContext:completion:","v","@@")) { sender=candidate; path=2; }
+        }
+        if(!sender) { [call finish:nil error:SLNError(8,@"本场评论服务尚未就绪")]; return NO; }
         for(id object in @[service,injector ?: NSNull.null,store ?: NSNull.null])
             for(NSString *key in @[@"commentForbidden",@"isBanned",@"isForbidden",@"disableComment",@"disableInputComment"])
                 if([DY778LiveRoomValue(object,key) boolValue]) { [call finish:nil error:SLNError(9,@"本场限制评论，已跳过口令")]; return NO; }
@@ -555,13 +569,32 @@ BOOL DY778SLNativeComment(UIViewController *host,NSString *room,NSString *text,D
             DY778LiveRoomValue(DY778LiveRoomValue(injector,@"commentContext"),@"plainText"),text)) {
             [call finish:nil error:SLNError(10,@"正在编辑评论，已保留草稿")]; return NO;
         }
-        call.keeper=service;
+        id context=nil;
+        if(path!=1) {
+            Class contextClass=NSClassFromString(@"IESLiveCommentContext");
+            SEL initSelector=NSSelectorFromString(@"initWithState:enterSource:type:");
+            id allocated=contextClass ? [contextClass alloc] : nil;
+            if(!allocated || !SLNCan(allocated,@"initWithState:enterSource:type:","@","qqq")) {
+                [call finish:nil error:SLNError(8,@"本场评论服务尚未就绪")]; return NO;
+            }
+            context=((id (*)(id,SEL,long long,long long,long long))objc_msgSend)(allocated,initSelector,0,0,0);
+            BOOL valid=DY778Write(context,@"publicScreenID",@(-1));
+            valid=DY778Write(context,@"publicScreenType",@0) && valid;
+            valid=DY778Write(context,@"currentState",@1) && valid;
+            valid=DY778Write(context,@"plainText",text) && valid;
+            valid=DY778Write(context,@"displayedText",[[NSAttributedString alloc] initWithString:text]) && valid;
+            if(!valid) { [call finish:nil error:SLNError(8,@"本场评论服务尚未就绪")]; return NO; }
+        }
+        call.keeper=context ? @[sender,context] : sender;
         void (^callback)(BOOL)=^(BOOL success) {
             [call finish:@{@"success":@(success)} error:success ? nil : SLNError(11,@"评论未发送成功")];
         };
         if(!SLNCurrent(host,room,call.account)) { [call finish:nil error:SLNError(2,@"直播间或账号已切换")]; return NO; }
         call.started=YES;
-        ((void (*)(id,SEL,id,long long,id,id,id))objc_msgSend)(service,NSSelectorFromString(selector),text,42,@"super_lottery",
+        if(path==0) ((void (*)(id,SEL,id,id,id))objc_msgSend)(sender,NSSelectorFromString(@"sendComment:commentContext:completion:"),text,context,callback);
+        else if(path==2) ((void (*)(id,SEL,id,id))objc_msgSend)(sender,NSSelectorFromString(@"sendCommentWithCommentContext:completion:"),context,callback);
+        else ((void (*)(id,SEL,id,long long,id,id,id))objc_msgSend)(sender,
+            NSSelectorFromString(@"sendComment:enterSource:requestSource:trackParams:completion:"),text,42,@"super_lottery",
             @{@"request_source":@"super_lottery",@"request_page":@""},callback);
         return YES;
     } @catch(__unused NSException *e) { [call finish:nil error:SLNError(8,@"评论接口暂不可用")]; return NO; }
