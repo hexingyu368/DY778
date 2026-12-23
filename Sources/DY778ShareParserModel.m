@@ -617,3 +617,25 @@ NSDictionary *DY778ShareParserDailyMedia(id aweme) {
         @"index":@0,@"label":@"日常作品",@"size":@""}];
     return result;
 }
+NSDictionary *DY778ShareParserLocalMedia(id aweme, NSString *sourceURL) {
+    if (!aweme) return nil;
+    NSMutableDictionary *seed=[@{@"__dy778_share_parser_v2":@YES,@"source":sourceURL ?: @""} mutableCopy];
+    NSMutableDictionary *result=[DY778ShareParserApplyingPostMetadata(seed,aweme) mutableCopy];
+    if (!result) result=seed;
+    if (DY778ShareParserMediaItems(result).count) return [result copy];
+    id video=DY778ShareModelValue(aweme,@"video");
+    NSString *url=DY778ShareModelFirstURL(video,@[@"playURL.originURLList",@"playURL.urlList",@"playURL.URLList",
+        @"h264URL.originURLList",@"h264URL.urlList",@"playAddr.urlList",@"play_addr.url_list",
+        @"getHighestQualityURL.originURLList",@"getHighestQualityURL.urlList",@"getHighestQualityURL"]);
+    NSString *cover=DY778ShareModelFirstURL(video,@[@"coverURL.originURLList",@"coverURL.urlList",
+        @"originCover.originURLList",@"cover.url_list",@"origin_cover.url_list"]);
+    if (url.length) {
+        result[@"video"]=url;
+        result[@"mediaItems"]=@[@{@"kind":@"video",@"imageURL":cover ?: @"",@"videoURL":url,
+            @"index":@0,@"label":@"视频作品",@"size":@""}];
+    } else if (cover.length) {
+        result[@"mediaItems"]=@[@{@"kind":@"image",@"imageURL":cover,@"videoURL":@"",
+            @"index":@0,@"label":@"作品封面",@"size":@""}];
+    }
+    return [result copy];
+}
