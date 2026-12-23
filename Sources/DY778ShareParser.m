@@ -794,6 +794,23 @@ static void DY778ShareShowResult(UIViewController *host,NSDictionary *result,NSU
     }];
 }
 
+static void DY778SharePresentLocal(UIViewController *panel,UIViewController *host,id aweme,NSString *url,NSUInteger generation) {
+    NSDictionary *local=DY778ShareParserLocalMedia(aweme,url);
+    if (!DY778ShareHasData(local)) {
+        DY778ShowToast(@"share.parse",@"尚未取得作品资料，请播放后重试",NO,NO); return;
+    }
+    __weak UIViewController *weakHost=host;
+    dispatch_block_t show=^{
+        dispatch_async(dispatch_get_main_queue(),^{
+            if (generation==DY778ShareParseGeneration) DY778ShareShowResult(weakHost,local,generation);
+        });
+    };
+    SEL dismiss=NSSelectorFromString(@"dismissAnimated:completion:");
+    if (DY778ShareCanDismiss(panel,dismiss)) ((void(*)(id,SEL,BOOL,id))objc_msgSend)(panel,dismiss,YES,[show copy]);
+    else if (panel.presentingViewController) [panel dismissViewControllerAnimated:YES completion:show];
+    else show();
+}
+
 static void DY778SharePresent(UIViewController *panel,id context) {
     NSCAssert(NSThread.isMainThread,@"Share parsing must start on main queue");
     id share=DY778ShareRead(context,@"shareContext") ?: context;
@@ -831,16 +848,15 @@ static void DY778SharePresent(UIViewController *panel,id context) {
     if (!url.length) url=DY778ShareString(DY778ShareRead(DY778ShareRead(aweme,@"shareInfo"),@"shareUrl"));
     NSURL *shareURL=[NSURL URLWithString:url];
     if (![@[@"http",@"https"] containsObject:shareURL.scheme.lowercaseString] || !shareURL.host.length) {
-        DY778ShowToast(@"share.parse",@"未获取到当前作品链接",NO,NO); return;
+        DY778SharePresentLocal(panel,host,aweme,url ?: @"",generation); return;
     }
     NSString *endpoint=DY778String(@"shareParser.endpoint");
-    if (!endpoint.length) { DY778ShowToast(@"share.parse",@"请先在作品解析中设置自定义解析接口",NO,NO); return; }
-    if (![endpoint hasSuffix:@"url="]) { DY778ShowToast(@"share.parse",@"解析接口地址需以 url= 结尾",NO,NO); return; }
+    if (!endpoint.length || ![endpoint hasSuffix:@"url="]) { DY778SharePresentLocal(panel,host,aweme,url,generation); return; }
     NSCharacterSet *unreserved=[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"];
     NSString *encoded=[url stringByAddingPercentEncodingWithAllowedCharacters:unreserved];
     NSURL *requestURL=[NSURL URLWithString:[endpoint stringByAppendingString:encoded ?: @""]];
     if (!requestURL || ![@[@"http",@"https"] containsObject:requestURL.scheme.lowercaseString] || !requestURL.host.length) {
-        DY778ShowToast(@"share.parse",@"解析接口地址无效",NO,NO); return;
+        DY778SharePresentLocal(panel,host,aweme,url,generation); return;
     }
     NSString *cacheKey=DY778ShareCacheKey(endpoint,url);
     __weak UIViewController *weakHost=host;
@@ -871,6 +887,8 @@ static void DY778SharePresent(UIViewController *panel,id context) {
                         DY778ShowToast(@"share.parse",@"作品可见性已变化，未缓存外部解析结果",NO,NO); return;
                     }
                     if (error || !http || http.statusCode<200 || http.statusCode>=300 || !DY778ShareHasData(enriched)) {
+                        NSDictionary *local=DY778ShareParserLocalMedia(aweme,url);
+                        if (DY778ShareHasData(local)) { DY778ShareShowResult(weakHost,local,generation); return; }
                         NSString *message=error.localizedDescription ?: (http && (http.statusCode<200 || http.statusCode>=300) ?
                             [NSString stringWithFormat:@"解析服务返回 HTTP %ld",(long)http.statusCode] : @"解析未返回有效作品数据");
                         DY778ShowToast(@"share.parse",message,NO,NO); return;
