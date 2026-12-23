@@ -16,3 +16,4 @@ NSString *DY778ShareParserMusicFilename(NSDictionary *result);
 FOUNDATION_EXPORT BOOL DY778ShareParserAllowsExternalParsing(id aweme);
 FOUNDATION_EXPORT BOOL DY778ShareParserIsDailyWork(id aweme);
 FOUNDATION_EXPORT NSDictionary *DY778ShareParserDailyMedia(id aweme);
+FOUNDATION_EXPORT NSDictionary *DY778ShareParserLocalMedia(id aweme, NSString *sourceURL);
