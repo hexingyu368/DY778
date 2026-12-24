@@ -439,7 +439,7 @@ static id SLNService(UIViewController *host,NSString *room,NSString *protocolNam
         }
     }
     Class attacherManager=NSClassFromString(@"IESLiveDIManager");
-        if(SLNCan(attacherManager,@"objectforProtocol:withContextAtttacher:",@"@",@"@@")) {
+        if(SLNCan(attacherManager,@"objectforProtocol:withContextAtttacher:","@","@@")) {
             @try {
                 id service=((id (*)(id,SEL,id,id))objc_msgSend)(attacherManager,
                     NSSelectorFromString(@"objectforProtocol:withContextAtttacher:"),protocol,host);
