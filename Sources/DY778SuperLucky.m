@@ -418,6 +418,26 @@ void DY778PresentSuperLucky(UIViewController *source) {
     DY778LiveAssistantPanelRegister(panel,c.host); [source presentViewController:panel animated:YES completion:nil]; [c tick];
 
 }
+NSString *DY778SuperLuckyStatusSummary(void) {
+    if (!DY778Bool(@"superLucky.enabled")) return @"未开启";
+    __block NSString *value = nil;
+    void (^read)(void) = ^{
+        DY778SLCoordinator *c = DY778SLCoordinator.shared;
+        NSDictionary *state = [c displayState] ?: @{};
+        NSString *status = [state[@"status"] isKindOfClass:NSString.class] ? state[@"status"] : @"";
+        NSString *text = [state[@"statusText"] isKindOfClass:NSString.class] ? state[@"statusText"] : @"";
+        BOOL hasActivity = state[@"detail"] != nil || c.entry != nil || c.officialPage != nil ||
+            DY778SLHas(c.lastTexts, @"超级福袋") || DY778SLHas(c.lastTexts, @"团购福袋");
+        if ([status isEqual:@"joined"]) value = [@"超级福袋已参与：" stringByAppendingString:text];
+        else if ([status isEqual:@"expired"]) value = [@"超级福袋已结束：" stringByAppendingString:text];
+        else if ([status isEqual:@"skipped"]) value = [@"超级福袋已跳过：" stringByAppendingString:text];
+        else if (hasActivity) value = [@"发现超级福袋：" stringByAppendingString:text.length ? text : @"准备参与"];
+        else value = @"等待超级福袋活动";
+    };
+    if (NSThread.isMainThread) read();
+    else dispatch_sync(dispatch_get_main_queue(), read);
+    return value ?: @"等待超级福袋活动";
+}
 static const char *SLType(const char *type) { while (type && *type && strchr("rnNoORV",*type)) type++; return type ?: ""; }
 static BOOL SLTypeIs(const char *actual,NSString *expected) {
     actual=SLType(actual);

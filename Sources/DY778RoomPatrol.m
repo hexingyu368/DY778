@@ -3,6 +3,7 @@
 #import "DY778Core.h"
 #import "DY778LuckyBag.h"
 #import "DY778LuckyFilter.h"
+#import "DY778SuperLucky.h"
 
 typedef NS_ENUM(NSInteger, DY778PatrolState) {
     DY778PatrolIdle, DY778PatrolPick, DY778PatrolEntering,
@@ -19,6 +20,7 @@ typedef NS_ENUM(NSInteger, DY778PatrolState) {
 @property(nonatomic) NSTimeInterval stateSince;
 @property(nonatomic) NSTimeInterval roomSince;
 @property(nonatomic) BOOL luckySeen;
+@property(nonatomic) BOOL superSeen;
 @property(nonatomic) NSInteger roomsVisited;
 @property(nonatomic) NSInteger scrollRounds;
 @property(nonatomic, copy) NSString *statusText;
@@ -275,6 +277,7 @@ static BOOL DY778FindBackButton(UIView *view, UIButton **out, CGFloat maxY) {
                 [self.visited addObject:identity];
                 self.roomsVisited++;
                 self.luckySeen = NO;
+                self.superSeen = NO;
                 DY778PatrolLog([NSString stringWithFormat:@"进入第 %ld 间：%@",
                     (long)self.roomsVisited, [identity substringToIndex:MIN(identity.length, 40)]]);
                 if (!DY778TapCell(self.listView, cell)) {
@@ -302,8 +305,10 @@ static BOOL DY778FindBackButton(UIView *view, UIButton **out, CGFloat maxY) {
         case DY778PatrolEntering: {
             UIViewController *top = DY778TopController();
             NSString *lucky = DY778LuckyStatusSummary();
+            NSString *superLucky = DY778SuperLuckyStatusSummary();
             BOOL inRoom = (top && top != self.listController) ||
-                (lucky.length && ![lucky isEqual:@"等待进入直播间"] && ![lucky isEqual:@"未开启"]);
+                (lucky.length && ![lucky isEqual:@"等待进入直播间"] && ![lucky isEqual:@"未开启"]) ||
+                (superLucky.length && ![superLucky isEqual:@"等待超级福袋活动"] && ![superLucky isEqual:@"未开启"]);
             if (inRoom) {
                 self.state = DY778PatrolInRoom;
                 self.roomSince = now;
@@ -319,24 +324,37 @@ static BOOL DY778FindBackButton(UIView *view, UIButton **out, CGFloat maxY) {
         }
         case DY778PatrolInRoom: {
             NSString *lucky = DY778LuckyStatusSummary();
+            NSString *superLucky = DY778SuperLuckyStatusSummary();
             BOOL hasLucky = [lucky containsString:@"发现福袋"] || [lucky containsString:@"准备参与"] ||
                 [lucky containsString:@"等待参与时机"] || [lucky containsString:@"口令"] ||
                 [lucky containsString:@"继续本场"] || [lucky containsString:@"正在核对"];
-            BOOL done = [lucky containsString:@"已参与"] || [lucky containsString:@"本场已结束"] ||
+            BOOL normalDone = [lucky containsString:@"已参与"] || [lucky containsString:@"本场已结束"] ||
                 [lucky containsString:@"本场已处理"] || [lucky containsString:@"筛选跳过"] ||
                 [lucky containsString:@"本场已跳过"];
+            BOOL hasSuper = [superLucky containsString:@"发现超级福袋"];
+            BOOL superDone = [superLucky containsString:@"超级福袋已参与"] ||
+                [superLucky containsString:@"超级福袋已结束"] ||
+                [superLucky containsString:@"超级福袋已跳过"];
             if (hasLucky && !self.luckySeen) {
                 self.luckySeen = YES;
-                DY778PatrolLog([NSString stringWithFormat:@"本房有福袋（%@），延长停留", lucky]);
-                DY778Toast(@"本房有福袋，停留等待参与");
+                DY778PatrolLog([NSString stringWithFormat:@"本房有普通福袋（%@），延长停留", lucky]);
+                DY778Toast(@"本房有普通福袋，停留等待参与");
+            }
+            if (hasSuper && !self.superSeen) {
+                self.superSeen = YES;
+                DY778PatrolLog([NSString stringWithFormat:@"本房有超级福袋（%@），延长停留", superLucky]);
+                DY778Toast(@"本房有超级福袋，停留等待参与");
             }
             double stay = DY778Number(@"luckyFilter.staySeconds");
             if (stay < 3) stay = 10;
             NSTimeInterval elapsed = now - self.roomSince;
-            BOOL shouldLeave = done || (!self.luckySeen && elapsed >= stay) ||
-                (self.luckySeen && elapsed >= MAX(stay, 180));
+            BOOL seenAny = self.luckySeen || self.superSeen;
+            BOOL allDone = (!self.luckySeen || normalDone) && (!self.superSeen || superDone);
+            BOOL shouldLeave = (seenAny && allDone) || (!seenAny && elapsed >= stay) ||
+                (seenAny && elapsed >= MAX(stay, 180));
             if (shouldLeave) {
-                DY778PatrolLog([NSString stringWithFormat:@"离开本房（福袋状态：%@）", lucky ?: @"未知"]);
+                DY778PatrolLog([NSString stringWithFormat:@"离开本房（普通：%@；超级：%@）",
+                    lucky ?: @"未知", superLucky ?: @"未知"]);
                 [self goBack];
             }
             return;

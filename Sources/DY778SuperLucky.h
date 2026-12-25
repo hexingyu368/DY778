@@ -3,3 +3,4 @@
 FOUNDATION_EXPORT void DY778InstallSuperLuckyHooks(void);
 FOUNDATION_EXPORT void DY778PresentSuperLucky(UIViewController *source);
 FOUNDATION_EXPORT void DY778PresentSuperLuckyHistory(UIViewController *source);
+FOUNDATION_EXPORT NSString *DY778SuperLuckyStatusSummary(void);
