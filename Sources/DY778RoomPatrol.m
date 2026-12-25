@@ -709,6 +709,72 @@ static BOOL DY778LynxTouchDispatch(UIView *card, UIWindow *window) {
                 @"Lynx触摸派发：event _touches exception=%@",
                 exception.name]);
         }
+        // 1.1-37：_touches=nil，dump event ivar 搵真正欄位；
+        // 試 _touchesByWindow（key=window，value=NSMutableSet）。
+        static dispatch_once_t ivarOnce;
+        dispatch_once(&ivarOnce, ^{
+            @try {
+                for (Class cur = [event class]; cur;
+                     cur = class_getSuperclass(cur)) {
+                    unsigned int count = 0;
+                    Ivar *ivars = class_copyIvarList(cur, &count);
+                    NSMutableArray<NSString *> *names =
+                        [NSMutableArray array];
+                    for (unsigned int i = 0; i < count; i++) {
+                        [names addObject:[NSString stringWithFormat:
+                            @"%s:%s", ivar_getName(ivars[i]),
+                            ivar_getTypeEncoding(ivars[i]) ?: "?"]];
+                    }
+                    if (ivars) free(ivars);
+                    DY778PatrolLog([NSString stringWithFormat:
+                        @"Lynx触摸派发：event ivar %@ [%@]",
+                        NSStringFromClass(cur),
+                        [names componentsJoinedByString:@","]]);
+                    if (cur == NSObject.class) break;
+                }
+            } @catch (NSException *exception) {
+                DY778PatrolLog([NSString stringWithFormat:
+                    @"Lynx触摸派发：event ivar dump exception=%@",
+                    exception.name]);
+            }
+        });
+        @try {
+            id byWindow = [event valueForKey:@"_touchesByWindow"];
+            DY778PatrolLog([NSString stringWithFormat:
+                @"Lynx触摸派发：event _touchesByWindow 類型=%@",
+                byWindow ? NSStringFromClass([byWindow class]) : @"nil"]);
+            UIWindow *win = touch.window;
+            if (win) {
+                NSMutableDictionary *dict = nil;
+                if ([byWindow isKindOfClass:NSMutableDictionary.class]) {
+                    dict = (NSMutableDictionary *)byWindow;
+                } else if ([byWindow isKindOfClass:NSDictionary.class]) {
+                    dict = [NSMutableDictionary
+                        dictionaryWithDictionary:(NSDictionary *)byWindow];
+                } else {
+                    dict = [NSMutableDictionary dictionary];
+                }
+                id existing = dict[win];
+                NSMutableSet *set = nil;
+                if ([existing isKindOfClass:NSMutableSet.class]) {
+                    set = (NSMutableSet *)existing;
+                } else if ([existing isKindOfClass:NSSet.class]) {
+                    set = [NSMutableSet setWithSet:(NSSet *)existing];
+                } else {
+                    set = [NSMutableSet set];
+                }
+                [set addObject:touch];
+                dict[win] = set;
+                if (dict != byWindow) {
+                    [event setValue:dict forKey:@"_touchesByWindow"];
+                }
+                DY778PatrolLog(@"Lynx触摸派发：event _touchesByWindow 已加入 touch");
+            }
+        } @catch (NSException *exception) {
+            DY778PatrolLog([NSString stringWithFormat:
+                @"Lynx触摸派发：event _touchesByWindow exception=%@",
+                exception.name]);
+        }
         NSUInteger allCount = 0;
         @try { allCount = [(UIEvent *)event allTouches].count; }
         @catch (__unused NSException *exception) {}
