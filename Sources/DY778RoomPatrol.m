@@ -55,6 +55,14 @@ typedef NS_ENUM(NSInteger, DY778PatrolState) {
 @property(nonatomic, copy) NSString *roomStayReason;
 @property(nonatomic) NSTimeInterval roomStayLoggedAt;
 @property(nonatomic, copy) NSString *currentCardIdentity;
+// 循環巡房（1.1-41）：記低巡過嘅主播名（pref luckyFilter.patrolRooms），
+// 上拉到盡頭（失敗/主播名唔變）就捲返頂/重新搜尋，循環返之前嘅房。
+@property(nonatomic, strong) NSMutableArray<NSString *> *cycleRooms;
+@property(nonatomic, copy) NSString *currentRoomAnchor;
+@property(nonatomic, copy) NSString *anchorBeforeSwipe;
+@property(nonatomic) NSInteger cycleCount;
+@property(nonatomic) NSInteger sameAnchorTicks;
+@property(nonatomic) NSTimeInterval lastCycleAt;
 + (instancetype)shared;
 @end
 
@@ -1603,6 +1611,57 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
     return best;
 }
 
+// 當前直播間主播名：左上主播掣（IESLiveButton label=主播名，
+// 12,52,247,36）；搵唔到用福袋資料嘅 anchor（roomTitle）兜底。
+static NSString *DY778CurrentAnchorName(UIWindow *window, UIView *exclude) {
+    if (window) {
+        NSMutableArray<UIView *> *out = [NSMutableArray array];
+        NSInteger budget = 8000;
+        DY778CollectMatching(window, window, ^BOOL(UIView *view, CGRect frame) {
+            NSString *label = [view.accessibilityLabel
+                stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            return frame.origin.x < 80 && frame.origin.y > 30 &&
+                frame.origin.y < 120 && frame.size.width > 80 &&
+                frame.size.height >= 24 && frame.size.height <= 60 &&
+                label.length > 0 && label.length <= 40 &&
+                ![label isEqual:@"退出直播"] &&
+                ![label containsString:@"关注"] &&
+                ![label containsString:@"口碑分"];
+        }, out, &budget, exclude);
+        // 優先 IESLiveButton，其次最闊嗰個。
+        UIView *best = nil;
+        for (UIView *candidate in out) {
+            if ([NSStringFromClass(candidate.class)
+                    containsString:@"IESLiveButton"]) { best = candidate; break; }
+            if (!best || candidate.bounds.size.width > best.bounds.size.width)
+                best = candidate;
+        }
+        if (best) return [best.accessibilityLabel
+            stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    }
+    NSDictionary *info = DY778LuckyFilterInfo() ?: DY778SuperLuckyFilterInfo();
+    NSString *anchor = [info[@"anchor"] isKindOfClass:NSString.class]
+        ? info[@"anchor"] : nil;
+    anchor = [anchor stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return anchor.length ? anchor : nil;
+}
+// 捲返頂（下拉返第一間）：直播間 table contentOffset 歸零。
+static BOOL DY778ScrollRoomToTop(UIWindow *window) {
+    if (!window) return NO;
+    UIScrollView *scroll = DY778LargestScrollView(window);
+    if (!scroll) scroll = DY778LargestList(window);
+    if (!scroll || scroll.contentOffset.y <= 1) return NO;
+    DY778PatrolLog([NSString stringWithFormat:
+        @"循環：下拉捲返頂（%@ offset %.0f→0）",
+        NSStringFromClass(scroll.class), scroll.contentOffset.y]);
+    [scroll setContentOffset:CGPointMake(scroll.contentOffset.x, 0)
+                    animated:YES];
+    return YES;
+}
+
 // 入房巡邏上拉刷下一間：優先搵直播間最大 scroll/table 改
 // contentOffset 一頁（直播間係 AWEAwemeDetailTableViewController
 // 嘅全屏 table）；改唔郁先派發 pan 手勢兜底。
@@ -1885,6 +1944,12 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
     UIWindow *window = DY778ActiveWindow();
     if (!window) { DY778Toast(@"找不到当前窗口"); return; }
     [self.visited removeAllObjects];
+    self.cycleRooms = [NSMutableArray array];
+    self.currentRoomAnchor = nil;
+    self.anchorBeforeSwipe = nil;
+    self.cycleCount = 0;
+    self.sameAnchorTicks = 0;
+    self.lastCycleAt = 0;
     self.roomsVisited = 0;
     self.scrollRounds = 0;
     self.searchAttempts = 0;
@@ -1922,7 +1987,7 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
         self.roomSince = CACurrentMediaTime();
         self.stateSince = self.roomSince;
         [self setStatus:@"入房巡邏中"];
-        DY778PatrolLog(@"入房巡邏開始（已喺直播間）：偵測福袋/超級福袋並按黑白名單/時間篩選，唔符合即上拉換房，冇福袋等10秒再查，仲冇上拉刷下一間");
+        DY778PatrolLog(@"入房巡邏開始（已喺直播間）：記低主播名循環巡房，偵測福袋/超級福袋並按黑白名單/時間篩選，唔符合即上拉換房，停留按自訂秒數，巡到盡頭循環返之前嘅房");
         DY778Toast(@"入房巡邏：冇福袋會上拉刷下一間，點紅色掣停止");
         return;
     }
@@ -2109,6 +2174,76 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
         }
         default: return;
     }
+}
+// 記錄當前直播間主播名到本輪清單 + pref（去重，上限 100）。
+- (void)recordCurrentRoomAnchor:(NSTimeInterval)now {
+    if (!self.inRoomMode || now < self.roomSince) return;
+    NSString *anchor = DY778CurrentAnchorName(
+        DY778ActiveWindow(), self.button);
+    if (!anchor.length) return;
+    if ([anchor isEqual:self.currentRoomAnchor]) return;
+    self.currentRoomAnchor = anchor;
+    if (!self.cycleRooms) self.cycleRooms = [NSMutableArray array];
+    BOOL known = [self.cycleRooms containsObject:anchor];
+    if (!known) [self.cycleRooms addObject:anchor];
+    id stored = [DY778Preferences()
+        objectForKey:@"luckyFilter.patrolRooms"];
+    NSMutableArray<NSString *> *rooms = [NSMutableArray array];
+    if ([stored isKindOfClass:NSArray.class])
+        for (id item in (NSArray *)stored)
+            if ([item isKindOfClass:NSString.class] &&
+                ![rooms containsObject:item])
+                [rooms addObject:item];
+    if (![rooms containsObject:anchor]) [rooms addObject:anchor];
+    while (rooms.count > 100) [rooms removeObjectAtIndex:0];
+    DY778Set(@"luckyFilter.patrolRooms", [rooms copy]);
+    DY778PatrolLog([NSString stringWithFormat:
+        @"記錄直播間：%@（本輪第 %lu 間，已記 %lu 間）",
+        anchor, (unsigned long)self.cycleRooms.count,
+        (unsigned long)rooms.count]);
+}
+// 巡到盡頭循環：先下拉捲返頂返第一間；唔得就退出重新搜尋。
+- (void)cycleToStart:(NSTimeInterval)now reason:(NSString *)reason {
+    if (now - self.lastCycleAt < 30 && self.lastCycleAt > 0) {
+        [self stopWithReason:@"循環太密，疑似上拉無效，已停止"];
+        return;
+    }
+    self.lastCycleAt = now;
+    self.cycleCount++;
+    DY778PatrolLog([NSString stringWithFormat:
+        @"巡到盡頭（%@），第 %ld 輪循環；本輪記低 %lu 間：%@",
+        reason, (long)self.cycleCount,
+        (unsigned long)self.cycleRooms.count,
+        self.cycleRooms.count
+            ? [self.cycleRooms componentsJoinedByString:@"、"] : @"（未記到主播名）"]);
+    UIWindow *window = DY778ActiveWindow();
+    self.anchorBeforeSwipe = nil;
+    self.sameAnchorTicks = 0;
+    if (DY778ScrollRoomToTop(window)) {
+        [self.cycleRooms removeAllObjects];
+        self.currentRoomAnchor = nil;
+        self.luckySeen = NO; self.superSeen = NO;
+        self.joinTapCount = 0; self.lastJoinTapAt = 0;
+        self.roomNoLuckyLogged = NO; self.roomExitMissTicks = 0;
+        self.roomFilterLogKey = nil; self.roomStayReason = nil;
+        self.roomStayLoggedAt = 0;
+        self.roomsVisited++;
+        self.roomSince = now + 3;
+        self.stateSince = now;
+        DY778Toast(@"巡到盡頭，循環返第一間");
+        return;
+    }
+    // 捲唔到頂：退出直播間重新搜尋巡房詞（列表撳卡入房受 Lynx
+    // 點擊限制，可能要手動入第一間再開入房巡邏）。
+    DY778PatrolLog(@"下拉捲返頂失敗，退出直播間重新搜尋循環");
+    self.inRoomMode = NO;
+    [self.cycleRooms removeAllObjects];
+    self.currentRoomAnchor = nil;
+    self.searchAttempts = 0;
+    self.liveTabTapped = NO;
+    self.state = DY778PatrolSearchOpen;
+    self.stateSince = now;
+    [self tryGoBackOnce];
 }
 - (void)stopWithReason:(NSString *)reason {
     if (self.state == DY778PatrolIdle) return;
@@ -2378,6 +2513,22 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
             return;
         case DY778PatrolEntering: {
             UIViewController *top = DY778TopController();
+            [self recordCurrentRoomAnchor:now];
+            // 上拉後主播名連續 3 秒唔變 = 到盡頭/上拉無效，循環返去。
+            if (self.inRoomMode && self.anchorBeforeSwipe.length &&
+                now >= self.roomSince && self.currentRoomAnchor.length) {
+                if ([self.currentRoomAnchor isEqual:self.anchorBeforeSwipe]) {
+                    if (++self.sameAnchorTicks >= 3) {
+                        [self cycleToStart:now
+                            reason:[NSString stringWithFormat:
+                                @"上拉後仍係 %@", self.currentRoomAnchor]];
+                        return;
+                    }
+                } else {
+                    self.anchorBeforeSwipe = nil;
+                    self.sameAnchorTicks = 0;
+                }
+            }
             NSString *lucky = DY778LuckyStatusSummary();
             NSString *superLucky = DY778SuperLuckyStatusSummary();
             BOOL joinPresent = NO;
@@ -2603,23 +2754,29 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
                 DY778Toast(@"本房有超级福袋，停留等待参与");
             }
             double stay = DY778Number(@"luckyFilter.staySeconds");
-            if (stay < 3) stay = 10;
-            // 入房巡邏：冇福袋等足 10 秒再偵測一次先上拉。
-            if (self.inRoomMode) stay = 10;
+            if (stay < 1) stay = 10;
+            if (stay > 300) stay = 300;
+            // 入房巡邏保留自訂停留秒數（預設 10；設 2 秒即快速掃房，
+            // 參與完唔等開獎，靠抖音開獎彈窗返去）。
 
             NSTimeInterval elapsed = now - self.roomSince;
             BOOL seenAny = self.luckySeen || self.superSeen;
             if (self.inRoomMode && !seenAny &&
                 !self.roomNoLuckyLogged) {
                 self.roomNoLuckyLogged = YES;
-                DY778PatrolLog(@"本房暫未偵測到福袋/超級福袋，等10秒再查，仲冇就上拉下一間");
+                DY778PatrolLog([NSString stringWithFormat:
+                    @"本房暫未偵測到福袋/超級福袋，等%.0f秒再查，仲冇就上拉下一間",
+                    DY778Number(@"luckyFilter.staySeconds") >= 1
+                        ? MIN(DY778Number(@"luckyFilter.staySeconds"), 300) : 10]);
             }
             BOOL allDone = (!self.luckySeen || normalDone) && (!self.superSeen || superDone);
             // 入房模式完成定義：已參與唔算完成，要等開獎/結束/跳過先算；
             // 一邊已參與等開獎、另一邊未見/已結束都唔走。
-            BOOL normalDoneInRoom = normalEnded || normalSkipped;
-            BOOL superDoneInRoom = superEnded || superSkipped;
-            BOOL participatedWaiting = self.inRoomMode &&
+            BOOL normalDoneInRoom = normalEnded || normalSkipped ||
+                (stay < 10 && normalParticipated);
+            BOOL superDoneInRoom = superEnded || superSkipped ||
+                (stay < 10 && superParticipated);
+            BOOL participatedWaiting = self.inRoomMode && stay >= 10 &&
                 ((self.luckySeen && normalParticipated) ||
                  (self.superSeen && superParticipated));
             BOOL allDoneInRoom = (!self.luckySeen || normalDoneInRoom) &&
@@ -2637,19 +2794,19 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
             BOOL shouldLeave = filterLeave || skippedLeave ||
                 (((seenAny && allDone) || (!seenAny && elapsed >= stay)) &&
                 !joinPresent) || joinExhausted || elapsed >= hardCap;
-            // 入房模式每間最少停 10 秒先再查/上拉，唔受 switchInterval
-            // （切換間隔 2 秒）影響；轉場嗰 2 秒 roomSince 未到都計入。
-            // 篩選唔符合唔等 10 秒，即刻換房（filterLeave 豁免）。
-            if (self.inRoomMode && elapsed < 10 && !filterLeave) shouldLeave = NO;
+            // 入房模式每間最少停自訂秒數先再查/上拉，唔受 switchInterval
+            // 影響；轉場嗰 2 秒 roomSince 未到都計入。
+            // 篩選唔符合唔等，即刻換房（filterLeave 豁免）。
+            if (self.inRoomMode && elapsed < stay && !filterLeave) shouldLeave = NO;
             if (self.inRoomMode && !shouldLeave) {
                 NSInteger remainNormal = DY778PatrolRemainingSeconds(lucky);
                 NSInteger remainSuper = DY778PatrolRemainingSeconds(superLucky);
                 NSInteger remain = MAX(remainNormal, remainSuper);
                 NSString *reason = participatedWaiting ? @"已參與，等開獎/福袋結束" :
                     filterWaitReason.length ? filterWaitReason :
-                    elapsed < 10 ? @"未滿最少停留10秒" :
+                    elapsed < stay ? [NSString stringWithFormat:@"未滿最少停留%.0f秒", stay] :
                     joinPresent ? @"一鍵參與面板開著，等參與" :
-                    !seenAny ? @"未偵測到福袋，等滿10秒再查" :
+                    !seenAny ? [NSString stringWithFormat:@"未偵測到福袋，等滿%.0f秒再查", stay] :
                     @"有福袋未完成，等參與/結束";
                 if (![reason isEqual:self.roomStayReason] ||
                     now - self.roomStayLoggedAt >= 15) {
@@ -2670,8 +2827,10 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
                         @"本房完成/冇福袋（普通：%@；超级：%@），上拉刷下一間",
                         lucky ?: @"未知", superLucky ?: @"未知"]);
                     UIWindow *window = DY778ActiveWindow();
+                    self.anchorBeforeSwipe = self.currentRoomAnchor;
+                    self.sameAnchorTicks = 0;
                     if (!DY778SwipeUpInRoom(window, self.button)) {
-                        [self stopWithReason:@"上拉刷下一間失敗"];
+                        [self cycleToStart:now reason:@"上拉唔到新房"];
                         return;
                     }
                     self.roomsVisited++;
