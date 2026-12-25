@@ -53,6 +53,146 @@ static void DY778PatrolLog(NSString *message) {
     DY778LuckyFilterLog([@"[巡房] " stringByAppendingString:message ?: @""]);
 }
 
+// 手動點擊監聽診斷（1.1-34）：界面偵查開時 hook LynxTouchHandler 四個方法，
+// 只 log 入參唔改行為，用嚟對比真人撳卡同合成觸摸嘅分別。hook 只裝一次，
+// log 受開關控制；每節上限 60 條，免沖走巡房日誌（上限 100 條）。
+static BOOL DY778LynxListenEnabled;
+static NSInteger DY778LynxListenCount;
+static void (*DY778OrigTouchesBeganInner)(id, SEL, NSSet *, id);
+static void (*DY778OrigTouchesEndedInner)(id, SEL, NSSet *, id);
+static void (*DY778OrigSendClickEvent)(id, SEL, id);
+static id (*DY778OrigDispatchEvent)(id, SEL, id, id, id);
+
+static NSString *DY778LynxListenDescribe(id object) {
+    if (!object) return @"nil";
+    @try {
+        NSString *text = [object description] ?: @"";
+        if (text.length > 200) text = [text substringToIndex:200];
+        return [NSString stringWithFormat:@"%@(%@)",
+            NSStringFromClass([object class]), text];
+    } @catch (__unused NSException *exception) {
+        return NSStringFromClass([object class]);
+    }
+}
+static NSString *DY778LynxListenTouch(id object) {
+    if (![object isKindOfClass:UITouch.class])
+        return DY778LynxListenDescribe(object);
+    UITouch *touch = (UITouch *)object;
+    @try {
+        CGPoint point = [touch locationInView:nil];
+        return [NSString stringWithFormat:
+            @"UITouch xy=%.0f,%.0f phase=%ld tap=%lu view=%@ window=%@ ts=%.3f",
+            point.x, point.y, (long)touch.phase,
+            (unsigned long)touch.tapCount,
+            NSStringFromClass(touch.view.class),
+            NSStringFromClass(touch.window.class), touch.timestamp];
+    } @catch (NSException *exception) {
+        return [NSString stringWithFormat:@"UITouch(error %@)", exception.name];
+    }
+}
+static NSString *DY778LynxListenTouches(NSSet *touches) {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    @try {
+        for (id touch in touches ?: @[])
+            [parts addObject:DY778LynxListenTouch(touch)];
+    } @catch (__unused NSException *exception) {}
+    return parts.count ? [parts componentsJoinedByString:@"; "] : @"(空)";
+}
+static void DY778LynxListenLog(NSString *message) {
+    if (!DY778LynxListenEnabled) return;
+    if (++DY778LynxListenCount > 60) {
+        if (DY778LynxListenCount == 61)
+            DY778PatrolLog(@"[監聽] 已達 60 條上限，停止記錄（關再開界面偵查重置）");
+        return;
+    }
+    DY778PatrolLog([@"[監聽] " stringByAppendingString:message]);
+}
+static void DY778HookTouchesBeganInner(id self, SEL cmd, NSSet *touches,
+                                       id event) {
+    @try {
+        DY778LynxListenLog([NSString stringWithFormat:
+            @"touchesBeganInner touches=%@ event=%@",
+            DY778LynxListenTouches(touches),
+            DY778LynxListenDescribe(event)]);
+    } @catch (__unused NSException *exception) {}
+    if (DY778OrigTouchesBeganInner)
+        DY778OrigTouchesBeganInner(self, cmd, touches, event);
+}
+static void DY778HookTouchesEndedInner(id self, SEL cmd, NSSet *touches,
+                                       id event) {
+    @try {
+        DY778LynxListenLog([NSString stringWithFormat:
+            @"touchesEndedInner touches=%@ event=%@",
+            DY778LynxListenTouches(touches),
+            DY778LynxListenDescribe(event)]);
+    } @catch (__unused NSException *exception) {}
+    if (DY778OrigTouchesEndedInner)
+        DY778OrigTouchesEndedInner(self, cmd, touches, event);
+}
+static void DY778HookSendClickEvent(id self, SEL cmd, id touch) {
+    @try {
+        DY778LynxListenLog([NSString stringWithFormat:@"sendClickEvent %@",
+            DY778LynxListenTouch(touch)]);
+    } @catch (__unused NSException *exception) {}
+    if (DY778OrigSendClickEvent) DY778OrigSendClickEvent(self, cmd, touch);
+}
+static id DY778HookDispatchEvent(id self, SEL cmd, id event, id target,
+                                 id touch) {
+    @try {
+        DY778LynxListenLog([NSString stringWithFormat:
+            @"dispatchEvent event=%@ target=%@ touch=%@",
+            DY778LynxListenDescribe(event),
+            DY778LynxListenDescribe(target),
+            DY778LynxListenTouch(touch)]);
+    } @catch (__unused NSException *exception) {}
+    return DY778OrigDispatchEvent
+        ? DY778OrigDispatchEvent(self, cmd, event, target, touch) : nil;
+}
+static void DY778LynxListenSetEnabled(BOOL enabled) {
+    DY778LynxListenEnabled = enabled;
+    if (!enabled) return;
+    DY778LynxListenCount = 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        @try {
+            Class cls = NSClassFromString(@"LynxTouchHandler");
+            if (!cls) {
+                DY778PatrolLog(@"[監聽] 搵唔到 LynxTouchHandler，hook 失敗");
+                return;
+            }
+            struct { NSString *name; IMP replacement; IMP *original; } hooks[] = {
+                {@"touchesBeganInner:withEvent:",
+                 (IMP)DY778HookTouchesBeganInner,
+                 (IMP *)&DY778OrigTouchesBeganInner},
+                {@"touchesEndedInner:withEvent:",
+                 (IMP)DY778HookTouchesEndedInner,
+                 (IMP *)&DY778OrigTouchesEndedInner},
+                {@"sendClickEvent:", (IMP)DY778HookSendClickEvent,
+                 (IMP *)&DY778OrigSendClickEvent},
+                {@"dispatchEvent:toTarget:touch:",
+                 (IMP)DY778HookDispatchEvent,
+                 (IMP *)&DY778OrigDispatchEvent},
+            };
+            for (NSUInteger i = 0; i < 4; i++) {
+                SEL selector = NSSelectorFromString(hooks[i].name);
+                Method method = class_getInstanceMethod(cls, selector);
+                NSString *encoding = method
+                    ? [NSString stringWithUTF8String:
+                        method_getTypeEncoding(method) ?: ""] : @"";
+                BOOL ok = DY778Hook(cls, selector, hooks[i].replacement,
+                                    hooks[i].original);
+                DY778PatrolLog([NSString stringWithFormat:
+                    @"[監聽] hook %@ %@ encoding=%@", hooks[i].name,
+                    ok ? @"成功" : @"失敗", encoding]);
+            }
+        } @catch (NSException *exception) {
+            DY778PatrolLog([NSString stringWithFormat:
+                @"[監聽] hook 異常 %@", exception.name]);
+        }
+    });
+    DY778PatrolLog(@"[監聽] 手動點擊監聽已開，去直播列表手動撳一張卡入房");
+}
+
 static void DY778CollectLabels(UIView *view, NSMutableArray<NSString *> *out) {
     if (out.count >= 6) return;
     if ([view isKindOfClass:UILabel.class]) {
@@ -1326,7 +1466,8 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.dumpButton.superview) {
             [self.dumpButton removeFromSuperview];
-            DY778Toast(@"界面侦查按钮已隐藏");
+            DY778LynxListenSetEnabled(NO);
+            DY778Toast(@"界面侦查按钮已隐藏，點擊監聽已關");
             return;
         }
         UIWindow *window = DY778ActiveWindow();
@@ -1348,7 +1489,8 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
         }
         [window addSubview:self.dumpButton];
         [window bringSubviewToFront:self.dumpButton];
-        DY778Toast(@"去首页/直播列表点「界面侦查」，再到抓包记录复制");
+        DY778LynxListenSetEnabled(YES);
+        DY778Toast(@"監聽已開：去直播列表手動撳卡入房，再複製巡房日志");
     });
 }
 - (void)dumpButtonPanned:(UIPanGestureRecognizer *)pan {
