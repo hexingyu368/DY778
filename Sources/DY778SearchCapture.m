@@ -4,9 +4,9 @@
 #import "DY778RadarModel.h"
 #import <objc/message.h>
 
-// 1.1-12：抖音搜索走 TTNet 自研栈，NSURLSession 抓不到；新增
-// TTNetworkManagerChromium / AWENetworkService hook 点。cookie/token/密码/session/
-// device id 等敏感字段一律打码，值截断。不记录请求头，不记录响应。
+// 1.1-13：TTNet/AWE hook 仍抓不到搜索请求，加类名侦查 dump 搜索/直播相关
+// 类与方法名，确认真实入口。cookie/token/密码/session/device id 等敏感字段
+// 一律打码，值截断。不记录请求头，不记录响应，不读用户数据。
 
 static BOOL DY778CaptureSensitiveName(NSString *name) {
     NSString *lower = name.lowercaseString ?: @"";
@@ -81,8 +81,26 @@ static void DY778CaptureAppend(NSString *line) {
     NSLog(@"[DY778SearchCapture] %@", line);
 }
 
+// description 脱敏：敏感键值打码、长串（疑似 token）打码、截断 120 字。
+static NSString *DY778CaptureSanitize(NSString *text) {
+    NSMutableString *result = [NSMutableString stringWithString:text ?: @""];
+    NSRegularExpression *pair = [NSRegularExpression regularExpressionWithPattern:
+        @"(?i)(token|cookie|session|password|passwd|device|uuid|idfa|idfv|ttwid|bogus|sign|auth|secret|openudid|cdid|install_id|user_id|sec_uid|account|phone|mobile|uid|iid|did|key|sid|mid)(\\s*[:=]\\s*)[^\\s&,;\\]]+"
+        options:0 error:nil];
+    [pair replaceMatchesInString:result options:0
+        range:NSMakeRange(0, result.length) withTemplate:@"$1$2<masked>"];
+    NSRegularExpression *longRun = [NSRegularExpression regularExpressionWithPattern:
+        @"[A-Za-z0-9_\\-]{33,}" options:0 error:nil];
+    [longRun replaceMatchesInString:result options:0
+        range:NSMakeRange(0, result.length) withTemplate:@"<masked>"];
+    if (result.length > 120)
+        return [[result substringToIndex:120] stringByAppendingString:@"…"];
+    return result;
+}
+
 static void DY778CaptureRecord(NSURLRequest *request) {
     if (!request.URL || !DY778Bool(@"searchCapture.enabled")) return;
+    if (!request.URL.host.length && !request.URL.path.length) return;
     NSURLComponents *components = [NSURLComponents componentsWithURL:request.URL
         resolvingAgainstBaseURL:NO];
     NSMutableString *line = [NSMutableString stringWithFormat:@"%@ %@%@",
@@ -117,7 +135,16 @@ static void DY778CaptureRecordURL(NSString *method, id urlValue, id params) {
     if (!DY778Bool(@"searchCapture.enabled")) return;
     NSString *urlText = [urlValue isKindOfClass:NSString.class] ? urlValue
         : [urlValue isKindOfClass:NSURL.class] ? [(NSURL *)urlValue absoluteString] : @"";
-    if (!urlText.length) return;
+    if (!urlText.length) {
+        // url 不是字符串/NSURL：记类名与脱敏 description，不写空行；空值跳过。
+        if (!urlValue) return;
+        NSString *desc = DY778CaptureSanitize([urlValue description]);
+        if (!desc.length) return;
+        DY778CaptureAppend([NSString stringWithFormat:@"%@ <url:%@> %@",
+            method.length ? method : @"GET",
+            NSStringFromClass([urlValue class]), desc]);
+        return;
+    }
     NSURL *url = [NSURL URLWithString:urlText];
     NSMutableString *line = [NSMutableString stringWithFormat:@"%@ %@%@",
         method.length ? method : @"GET", url.host ?: @"", url.path ?: urlText];
@@ -241,6 +268,82 @@ static id DY778CaptureAWEPostModel(id self, SEL _cmd, id url, id params,
         : nil;
 }
 
+
+// 类名侦查：只列类名/方法名，不实例化、不读用户数据。
+static NSArray<NSString *> *DY778CaptureMethodNames(Class cls, NSArray<NSString *> *keywords) {
+    NSMutableArray<NSString *> *names = [NSMutableArray new];
+    for (Class target in @[cls, object_getClass(cls)]) {
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(target, &count);
+        for (unsigned int i = 0; i < count; i++) {
+            NSString *name = NSStringFromSelector(method_getName(methods[i]));
+            NSString *lower = name.lowercaseString;
+            for (NSString *word in keywords) {
+                if ([lower containsString:word]) {
+                    [names addObject:name];
+                    break;
+                }
+            }
+        }
+        if (methods) free(methods);
+    }
+    return names;
+}
+
+static void DY778CaptureClassDump(void) {
+    NSMutableArray<NSString *> *lines = [NSMutableArray new];
+    [lines addObject:@"[class dump start]"];
+    // 网络入口类：全部 request/get/post 开头方法。
+    for (NSString *className in @[@"TTNetworkManagerChromium", @"AWENetworkService"]) {
+        Class cls = NSClassFromString(className);
+        if (!cls) {
+            [lines addObject:[NSString stringWithFormat:@"[net] %@ <not loaded>", className]];
+            continue;
+        }
+        for (Class target in @[cls, object_getClass(cls)]) {
+            unsigned int count = 0;
+            Method *methods = class_copyMethodList(target, &count);
+            for (unsigned int i = 0; i < count; i++) {
+                NSString *name = NSStringFromSelector(method_getName(methods[i]));
+                NSString *lower = name.lowercaseString;
+                if ([lower hasPrefix:@"request"] || [lower hasPrefix:@"get"] ||
+                        [lower hasPrefix:@"post"])
+                    [lines addObject:[NSString stringWithFormat:@"[net] %@ %@%@",
+                        className, class_isMetaClass(target) ? @"+" : @"-", name]];
+            }
+            if (methods) free(methods);
+        }
+    }
+    // 搜索/直播相关类。
+    NSArray<NSString *> *methodWords = @[@"search", @"live", @"keyword",
+        @"request", @"fetch", @"load"];
+    unsigned int classCount = 0;
+    Class *classes = objc_copyClassList(&classCount);
+    for (unsigned int i = 0; i < classCount && lines.count < 200; i++) {
+        NSString *name = NSStringFromClass(classes[i]);
+        BOOL hit = ([name containsString:@"Search"] && [name containsString:@"Live"]) ||
+            [name containsString:@"AWESearch"] || [name containsString:@"IESLive"] ||
+            [name containsString:@"SearchLive"];
+        if (!hit) continue;
+        NSArray<NSString *> *methods = DY778CaptureMethodNames(classes[i], methodWords);
+        [lines addObject:[NSString stringWithFormat:@"[cls] %@ (%lu methods)",
+            name, (unsigned long)methods.count]];
+        for (NSString *method in methods) {
+            if (lines.count >= 200) break;
+            [lines addObject:[NSString stringWithFormat:@"[cls] %@ %@", name, method]];
+        }
+    }
+    if (classes) free(classes);
+    [lines addObject:@"[class dump end]"];
+    if (lines.count > 200) {
+        NSMutableArray<NSString *> *trimmed =
+            [[lines subarrayWithRange:NSMakeRange(0, 199)] mutableCopy];
+        [trimmed addObject:@"[class dump end]"];
+        lines = trimmed;
+    }
+    for (NSString *line in lines) DY778CaptureAppend(line);
+}
+
 void DY778InstallSearchCaptureHooks(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -345,12 +448,19 @@ void DY778SearchCaptureClear(void) {
     self.navigationItem.rightBarButtonItems = @[
         [[UIBarButtonItem alloc] initWithTitle:@"复制" style:UIBarButtonItemStylePlain
             target:self action:@selector(copyLog)],
+        [[UIBarButtonItem alloc] initWithTitle:@"侦查" style:UIBarButtonItemStylePlain
+            target:self action:@selector(classDump)],
         [[UIBarButtonItem alloc] initWithTitle:@"清空" style:UIBarButtonItemStylePlain
             target:self action:@selector(clearLog)]];
 }
 - (void)copyLog {
     UIPasteboard.generalPasteboard.string = DY778SearchCaptureExportText();
     DY778SuccessToast(@"抓包记录已复制");
+}
+- (void)classDump {
+    DY778CaptureClassDump();
+    self.textView.text = DY778SearchCaptureExportText();
+    DY778SuccessToast(@"类名侦查已写入记录");
 }
 - (void)clearLog {
     DY778SearchCaptureClear();
