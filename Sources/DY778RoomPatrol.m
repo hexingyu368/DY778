@@ -45,6 +45,11 @@ typedef NS_ENUM(NSInteger, DY778PatrolState) {
 // 祖先、3 手勢、4 sendActions、5 Lynx觸摸派發、6 系統觸摸）；identity 用嚟喺卡被
 // 回收時重新搵返。
 @property(nonatomic) NSInteger cardTapAttempt;
+// 入房巡邏模式（1.1-38）：已喺直播間開巡房，唔返列表，
+// 冇福袋等 10 秒再查、仲冇就上拉刷下一間，循環。
+@property(nonatomic) BOOL inRoomMode;
+@property(nonatomic) BOOL roomNoLuckyLogged;
+@property(nonatomic) NSInteger roomExitMissTicks;
 @property(nonatomic, copy) NSString *currentCardIdentity;
 + (instancetype)shared;
 @end
@@ -754,7 +759,11 @@ static BOOL DY778LynxTouchDispatch(UIView *card, UIWindow *window) {
                 } else {
                     dict = [NSMutableDictionary dictionary];
                 }
-                id existing = dict[win];
+                // UIWindow 唔符合 NSCopying，唔可以直接做 dict key
+                // （1.1-37 編譯失敗）；真 event 用 NSValue 包住 window。
+                NSValue *winKey =
+                    [NSValue valueWithNonretainedObject:win];
+                id existing = dict[winKey];
                 NSMutableSet *set = nil;
                 if ([existing isKindOfClass:NSMutableSet.class]) {
                     set = (NSMutableSet *)existing;
@@ -764,7 +773,7 @@ static BOOL DY778LynxTouchDispatch(UIView *card, UIWindow *window) {
                     set = [NSMutableSet set];
                 }
                 [set addObject:touch];
-                dict[win] = set;
+                dict[winKey] = set;
                 if (dict != byWindow) {
                     [event setValue:dict forKey:@"_touchesByWindow"];
                 }
@@ -1565,6 +1574,93 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
     return best;
 }
 
+// 入房巡邏上拉刷下一間：優先搵直播間最大 scroll/table 改
+// contentOffset 一頁（直播間係 AWEAwemeDetailTableViewController
+// 嘅全屏 table）；改唔郁先派發 pan 手勢兜底。
+static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
+    if (!window) return NO;
+    UIScrollView *scroll = DY778LargestScrollView(window);
+    if (!scroll) scroll = DY778LargestList(window);
+    if (scroll) {
+        CGFloat page = scroll.bounds.size.height;
+        CGFloat maxOffset = MAX(0,
+            scroll.contentSize.height - page);
+        CGFloat target = MIN(maxOffset,
+            scroll.contentOffset.y + page);
+        if (target > scroll.contentOffset.y + 1) {
+            [scroll setContentOffset:
+                CGPointMake(scroll.contentOffset.x, target)
+                            animated:YES];
+            DY778PatrolLog([NSString stringWithFormat:
+                @"上拉刷下一間（%@ contentOffset %.0f→%.0f）",
+                NSStringFromClass(scroll.class),
+                scroll.contentOffset.y, target]);
+            return YES;
+        }
+        DY778PatrolLog([NSString stringWithFormat:
+            @"上拉：%@ 已到底（offset=%.0f content=%.0f），試 pan 手勢",
+            NSStringFromClass(scroll.class),
+            scroll.contentOffset.y, scroll.contentSize.height]);
+    }
+    // pan 手勢兜底：搵全屏 view 上嘅 pan，逐個觸發 target/action。
+    NSMutableArray<UIView *> *stack =
+        [NSMutableArray arrayWithObject:window];
+    NSInteger budget = 4000;
+    while (stack.count && budget-- > 0) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+        @try {
+            if (view.hidden || view.alpha <= 0.05) continue;
+            if (view == exclude) continue;
+            if ([NSStringFromClass(view.class)
+                    hasPrefix:@"DY778"]) continue;
+            if (view.bounds.size.width > 300 &&
+                view.bounds.size.height > 500) {
+                for (UIGestureRecognizer *gesture in
+                     view.gestureRecognizers ?: @[]) {
+                    if (![gesture isKindOfClass:
+                            UIPanGestureRecognizer.class] ||
+                        !gesture.enabled) continue;
+                    // 只觸發 pan 本身，唔好誤觸 tap/longPress。
+                    BOOL fired = NO;
+                    for (id pair in DY778GestureTargetPairs(gesture)) {
+                        @try {
+                            SEL action = DY778SELFromPair(pair);
+                            id object = DY778KVCGet(pair,
+                                @[@"target", @"_target"]);
+                            if (!action || !object ||
+                                ![object respondsToSelector:action])
+                                continue;
+                            @try {
+                                [gesture setValue:
+                                    @(UIGestureRecognizerStateEnded)
+                                           forKey:@"state"];
+                            } @catch (__unused NSException *e) {}
+                            ((void (*)(id, SEL, id))objc_msgSend)(
+                                object, action, gesture);
+                            @try {
+                                [gesture setValue:
+                                    @(UIGestureRecognizerStatePossible)
+                                           forKey:@"state"];
+                            } @catch (__unused NSException *e) {}
+                            fired = YES;
+                        } @catch (__unused NSException *e) {}
+                    }
+                    if (fired) {
+                        DY778PatrolLog([NSString stringWithFormat:
+                            @"上拉刷下一間（pan 手勢 %@）",
+                            NSStringFromClass(view.class)]);
+                        return YES;
+                    }
+                }
+            }
+        } @catch (__unused NSException *exception) {}
+        [stack addObjectsFromArray:view.subviews ?: @[]];
+    }
+    DY778PatrolLog(@"上拉失敗：搵唔到可滾動直播間列表/pan 手勢");
+    return NO;
+}
+
 @implementation DY778RoomPatrol
 + (instancetype)shared {
     static DY778RoomPatrol *instance;
@@ -1779,6 +1875,26 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
     [self.timer invalidate];
     self.timer = [NSTimer scheduledTimerWithTimeInterval:1.0 target:self
         selector:@selector(tick) userInfo:nil repeats:YES];
+    // 已喺直播間（有「退出直播」）：入房巡邏，唔使搜尋/撳卡，
+    // 直接偵測福袋，冇就等 10 秒再查、仲冇上拉刷下一間。
+    if (DY778FindExitLiveButton(window, self.button)) {
+        self.inRoomMode = YES;
+        self.luckySeen = NO;
+        self.superSeen = NO;
+        self.joinTapCount = 0;
+        self.lastJoinTapAt = 0;
+        self.roomNoLuckyLogged = NO;
+        self.roomExitMissTicks = 0;
+        self.roomsVisited = 1;
+        self.state = DY778PatrolInRoom;
+        self.roomSince = CACurrentMediaTime();
+        self.stateSince = self.roomSince;
+        [self setStatus:@"入房巡邏中"];
+        DY778PatrolLog(@"入房巡邏開始（已喺直播間）：偵測福袋/超級福袋，冇就等10秒再查，仲冇上拉刷下一間");
+        DY778Toast(@"入房巡邏：冇福袋會上拉刷下一間，點紅色掣停止");
+        return;
+    }
+    self.inRoomMode = NO;
     if (alreadyList || !keyword.length) {
         if (!list) {
             [self.timer invalidate]; self.timer = nil;
@@ -1965,6 +2081,7 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
 - (void)stopWithReason:(NSString *)reason {
     if (self.state == DY778PatrolIdle) return;
     self.state = DY778PatrolIdle;
+    self.inRoomMode = NO;
     [self.timer invalidate]; self.timer = nil;
     [self setStatus:[NSString stringWithFormat:@"已停止（%@），共进 %ld 间", reason, (long)self.roomsVisited]];
     DY778PatrolLog(self.statusText);
@@ -2284,6 +2401,18 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
             return;
         }
         case DY778PatrolInRoom: {
+            if (self.inRoomMode) {
+                UIWindow *window = DY778ActiveWindow();
+                if (!window ||
+                    !DY778FindExitLiveButton(window, self.button)) {
+                    if (++self.roomExitMissTicks >= 5) {
+                        [self stopWithReason:@"已離開直播間"];
+                        return;
+                    }
+                } else {
+                    self.roomExitMissTicks = 0;
+                }
+            }
             NSString *lucky = DY778LuckyStatusSummary();
             NSString *superLucky = DY778SuperLuckyStatusSummary();
             BOOL superSkippedEarly = [superLucky containsString:@"超级福袋已跳过"];
@@ -2330,8 +2459,16 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
             }
             double stay = DY778Number(@"luckyFilter.staySeconds");
             if (stay < 3) stay = 10;
+            // 入房巡邏：冇福袋等足 10 秒再偵測一次先上拉。
+            if (self.inRoomMode) stay = 10;
+
             NSTimeInterval elapsed = now - self.roomSince;
             BOOL seenAny = self.luckySeen || self.superSeen;
+            if (self.inRoomMode && !seenAny &&
+                !self.roomNoLuckyLogged) {
+                self.roomNoLuckyLogged = YES;
+                DY778PatrolLog(@"本房暫未偵測到福袋/超級福袋，等10秒再查，仲冇就上拉下一間");
+            }
             BOOL allDone = (!self.luckySeen || normalDone) && (!self.superSeen || superDone);
             // 面板开着（一键参与按钮在屏）不返回，等任务达成/已参与；
             // 180 秒上限兜底，避免面板不关时无限停留。
@@ -2344,9 +2481,34 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
                 (((seenAny && allDone) || (!seenAny && elapsed >= stay)) &&
                 !joinPresent) || joinExhausted || elapsed >= MAX(stay, 180);
             if (shouldLeave) {
-                DY778PatrolLog([NSString stringWithFormat:@"离开本房（普通：%@；超级：%@）",
-                    lucky ?: @"未知", superLucky ?: @"未知"]);
-                [self goBack];
+                if (self.inRoomMode) {
+                    // 入房巡邏：唔返列表，上拉刷下一間繼續偵測。
+                    DY778PatrolLog([NSString stringWithFormat:
+                        @"本房完成/冇福袋（普通：%@；超级：%@），上拉刷下一間",
+                        lucky ?: @"未知", superLucky ?: @"未知"]);
+                    UIWindow *window = DY778ActiveWindow();
+                    if (!DY778SwipeUpInRoom(window, self.button)) {
+                        [self stopWithReason:@"上拉刷下一間失敗"];
+                        return;
+                    }
+                    self.roomsVisited++;
+                    self.luckySeen = NO;
+                    self.superSeen = NO;
+                    self.joinTapCount = 0;
+                    self.lastJoinTapAt = 0;
+                    self.roomNoLuckyLogged = NO;
+                    self.roomExitMissTicks = 0;
+                    // 畀 2 秒轉場，之後先開始計 10 秒偵測窗。
+                    self.roomSince = now + 2;
+                    self.stateSince = now;
+                    DY778PatrolLog([NSString stringWithFormat:
+                        @"已上拉，巡邏第 %ld 間",
+                        (long)self.roomsVisited]);
+                } else {
+                    DY778PatrolLog([NSString stringWithFormat:@"离开本房（普通：%@；超级：%@）",
+                        lucky ?: @"未知", superLucky ?: @"未知"]);
+                    [self goBack];
+                }
             }
             return;
         }
