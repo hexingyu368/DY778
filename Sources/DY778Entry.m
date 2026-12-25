@@ -48,6 +48,7 @@
 #import "DY778NowPlaying.h"
 #import "DY778AutoPlay.h"
 #import "DY778RadarStore.h"
+#import "DY778SearchCapture.h"
 
 typedef void (*DY778ModuleInstaller)(void);
 typedef NS_ENUM(NSUInteger, DY778ModuleIndex) {
@@ -99,6 +100,7 @@ typedef NS_ENUM(NSUInteger, DY778ModuleIndex) {
     DY778ModuleHomeInteraction,
     DY778ModuleSeatAudience,
     DY778ModuleAIComment,
+    DY778ModuleSearchCapture,
 };
 static DY778ModuleInstaller const DY778ModuleInstallers[] = {
     DY778InstallCoreHooks,
@@ -149,6 +151,7 @@ static DY778ModuleInstaller const DY778ModuleInstallers[] = {
     DY778InstallHomeInteraction,
     DY778InstallSeatAudience,
     DY778InstallAIComment,
+    DY778InstallSearchCaptureHooks,
 };
 static const NSUInteger DY778ModuleInstallerCount = sizeof(DY778ModuleInstallers) / sizeof(DY778ModuleInstallers[0]);
 static NSUInteger DY778ModuleInstallerIndex;
@@ -222,6 +225,8 @@ static BOOL DY778ModuleShouldInstall(DY778ModuleIndex module) {
         case DY778ModuleCommentColor:
 
             return YES;
+        case DY778ModuleSearchCapture:
+            return DY778Bool(@"searchCapture.enabled");
         case DY778ModuleAIComment:
             return DY778Bool(@"aiComment.enabled") || [DY778Preferences() arrayForKey:@"aiComment.toolbarOrder"].count ||
                 [DY778Preferences() arrayForKey:@"aiComment.toolbarHidden"].count;

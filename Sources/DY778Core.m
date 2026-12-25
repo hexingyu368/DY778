@@ -17,7 +17,7 @@
 #import "DY778ListClear.h"
 #import <math.h>
 
-NSString *const DY778Version = @"1.1-9";
+NSString *const DY778Version = @"1.1-10";
 #ifndef DY778_BUILD_TIME
 #define DY778_BUILD_TIME "未记录"
 #endif
@@ -98,6 +98,7 @@ NSDictionary *DY778DefaultValues(void) {
         @"luckyFilter.maxRemaining": @0, @"luckyFilter.blacklist": @"", @"luckyFilter.timing": @NO,
         @"luckyFilter.searchEnabled": @NO, @"luckyFilter.searchKeywords": @"",
         @"luckyFilter.staySeconds": @60, @"luckyFilter.switchInterval": @10,
+        @"searchCapture.enabled": @NO,
         @"redEnvelope.haptics": @YES, @"redEnvelope.compact": @YES, @"redEnvelope.notifyResult": @YES,
         @"liveTools.defaultIdentity": @"guest", @"liveTools.cardIdentity": @NO,
         @"liveTools.cardIdentity.backgroundColor": @"", @"liveTools.cardIdentity.selectedColor": @"",

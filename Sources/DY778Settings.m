@@ -55,6 +55,7 @@
 #import "DY778ListClear.h"
 #import "DY778RedEnvelope.h"
 #import "DY778SuperLucky.h"
+#import "DY778SearchCapture.h"
 #import "DY778UsageNotice.h"
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
@@ -118,7 +119,9 @@ static NSDictionary *DY778LuckySearchSection(void) {
         DY778Row(@"启用自动搜索换房", @"未接通，开启暂不生效", @"switch", @"luckyFilter.searchEnabled", @"magnifyingglass"),
         DY778Row(@"搜索关键词", @"逗号分隔", @"text", @"luckyFilter.searchKeywords", @"text.magnifyingglass"),
         DY778Row(@"每房停留秒数", @"接通后生效", @"number", @"luckyFilter.staySeconds", @"clock"),
-        DY778Row(@"换房间隔秒数", @"至少5秒，接通后生效", @"number", @"luckyFilter.switchInterval", @"arrow.triangle.2.circlepath")]);
+        DY778Row(@"换房间隔秒数", @"至少5秒，接通后生效", @"number", @"luckyFilter.switchInterval", @"arrow.triangle.2.circlepath"),
+        DY778Row(@"搜索抓包模式", @"开启后手动搜索并点直播分页面，记录接口供开发接通", @"switch", @"searchCapture.enabled", @"record.circle"),
+        DY778Row(@"查看抓包记录", @"查看、复制或清空脱敏记录", @"action", @"searchCapture.view", @"doc.text.magnifyingglass")]);
 }
 static BOOL DY778StyleRowEnabled(NSDictionary *row) {
     NSString *key=row[@"key"];
@@ -2660,6 +2663,7 @@ static NSString *DY778CommentPreviewIssue(NSString *sample) {
     if ([key isEqualToString:@"luckyHistory"]) { DY778PresentLuckyHistory(self); return; }
     if ([key isEqualToString:@"redEnvelopeHistory"]) { DY778PresentRedEnvelopeHistory(self); return; }
     if ([key isEqualToString:@"superLuckyHistory"]) { DY778PresentSuperLuckyHistory(self); return; }
+    if ([key isEqualToString:@"searchCapture.view"]) { DY778PresentSearchCapture(self); return; }
     if ([key isEqualToString:@"resetSuperLuckyPosition"]) {
         for (NSString *positionKey in @[@"superLucky.entryPosition.portrait", @"superLucky.entryPosition.landscape"])
             [DY778Preferences() removeObjectForKey:positionKey];
