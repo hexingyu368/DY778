@@ -113,9 +113,9 @@ static BOOL DY778TapCell(UIScrollView *list, UIView *cell) {
     } @catch (__unused NSException *exception) { return NO; }
     // 兜底：触发 cell 上的点按手势目标。
     for (UIGestureRecognizer *gesture in cell.gestureRecognizers) {
-        if ([gesture isKindOfClass:UITapGestureRecognizer.class] && gesture.enabled) {
+        if (YES) {
             @try {
-                for (id target in [gesture valueForKey:@"targets"] ?: @[]) {
+                for (id target in ([gesture valueForKey:@"targets"] ?: [gesture valueForKey:@"_targets"]) ?: @[]) {
                     SEL action = NSSelectorFromString([target valueForKey:@"action"] ?: @"");
                     id object = [target valueForKey:@"target"];
                     if (action && [object respondsToSelector:action])
@@ -191,15 +191,11 @@ static void DY778FindJoinCandidates(UIView *view, UIWindow *window,
         for (UIView *ancestor = view; ancestor && ancestor != window;
              ancestor = ancestor.superview) {
             BOOL tappable = [ancestor isKindOfClass:UIControl.class];
-            if (!tappable)
-                for (UIGestureRecognizer *gesture in ancestor.gestureRecognizers)
-                    if (gesture.enabled)
-                        tappable = YES;
+            if (!tappable && ancestor.gestureRecognizers.count)
+                tappable = YES;
             if (tappable) { target = ancestor; break; }
         }
-        BOOL enabled = ![target isKindOfClass:UIControl.class] ||
-            [(UIControl *)target isEnabled];
-        if (enabled && DY778ViewVisibleOnScreen(target, window) &&
+        if (DY778ViewVisibleOnScreen(target, window) &&
             ![out containsObject:target])
             [out addObject:target];
         return; // 命中子树不再深入，避免重复候选
@@ -209,140 +205,176 @@ static void DY778FindJoinCandidates(UIView *view, UIWindow *window,
 }
 
 static NSString *DY778LastTapFailReason = nil;
-static BOOL DY778TapJoinTarget(UIView *target) {
-    DY778LastTapFailReason = nil;
-    @try {
-        if ([target isKindOfClass:UIControl.class]) {
-            if (![(UIControl *)target isEnabled]) {
-                DY778LastTapFailReason = @"control disabled";
-                return NO;
-            }
-            [(UIControl *)target sendActionsForControlEvents:UIControlEventTouchUpInside];
-            return YES;
-        }
-        // 向上最多 6 層搵任何手勢（真機：唔係 UITapGestureRecognizer），
-        // 逐個觸發 targets，state 設 Ended 後還原。
-        UIView *ancestor = target;
-        for (NSInteger level = 0; ancestor && level < 6; level++) {
-            for (UIGestureRecognizer *gesture in ancestor.gestureRecognizers ?: @[]) {
-                if (!gesture.enabled) continue;
-                id targets = nil;
-                @try { targets = [gesture valueForKey:@"targets"]; }
-                @catch (__unused NSException *exception) { targets = nil; }
-                if (![targets isKindOfClass:NSArray.class] ||
-                    ![(NSArray *)targets count]) continue;
-                BOOL fired = NO;
-                for (id pair in (NSArray *)targets) {
-                    @try {
-                        id rawAction = [pair valueForKey:@"action"];
-                        SEL action = NULL;
-                        if ([rawAction isKindOfClass:NSString.class])
-                            action = NSSelectorFromString((NSString *)rawAction);
-                        else if ([rawAction isKindOfClass:NSValue.class])
-                            action = (SEL)[(NSValue *)rawAction pointerValue];
-                        id object = [pair valueForKey:@"target"];
-                        if (!action || !object ||
-                            ![object respondsToSelector:action]) continue;
-                        @try {
-                            [gesture setValue:@(UIGestureRecognizerStateEnded)
-                                       forKey:@"state"];
-                        } @catch (__unused NSException *exception) {}
-                        ((void (*)(id, SEL, id))objc_msgSend)(object, action, gesture);
-                        @try {
-                            [gesture setValue:@(UIGestureRecognizerStatePossible)
-                                       forKey:@"state"];
-                        } @catch (__unused NSException *exception) {}
-                        fired = YES;
-                    } @catch (__unused NSException *exception) {}
-                }
-                if (fired) {
-                    DY778PatrolLog([NSString stringWithFormat:
-                        @"手勢觸發點擊（%@，手勢 %@）",
-                        NSStringFromClass(ancestor.class),
-                        NSStringFromClass(gesture.class)]);
-                    return YES;
-                }
-            }
-            ancestor = ancestor.superview;
-        }
-        DY778LastTapFailReason = target.gestureRecognizers.count
-            ? @"有手勢但 targets 空/不響應" : @"向上6層冇手勢且非UIControl";
-    } @catch (NSException *exception) {
-        DY778LastTapFailReason = [NSString stringWithFormat:@"exception %@",
-            exception.name ?: @"?"];
-        return NO;
-    }
-    return NO;
-}
 
-// ---- 手勢觸發 helper ----
-// 真機偵查證實合成觸摸私有接口缺失（setWindow/setPhase/addTouch=0），
-// 座標點擊無效。改為直接觸發元素身上嘅 UITapGestureRecognizer：
-// KVC 攞 targets，逐個 target/action 用 objc_msgSend 調用（傳 gesture 本身）。
-static BOOL DY778FireTapGestures(UIView *view, NSString *what) {
-    if (!view || ![NSThread isMainThread]) return NO;
-    BOOL fired = NO;
-    NSInteger actions = 0;
-    NSMutableArray<NSString *> *gestureClasses = [NSMutableArray array];
-    @try {
-        for (UIGestureRecognizer *gesture in view.gestureRecognizers ?: @[]) {
-            if (!gesture.enabled) continue;
-            id targets = nil;
-            @try { targets = [gesture valueForKey:@"targets"]; }
-            @catch (__unused NSException *exception) { targets = nil; }
-            if (![targets isKindOfClass:NSArray.class]) continue;
-            for (id pair in (NSArray *)targets) {
-                @try {
-                    id rawAction = [pair valueForKey:@"action"];
-                    SEL action = NULL;
-                    if ([rawAction isKindOfClass:NSString.class])
-                        action = NSSelectorFromString((NSString *)rawAction);
-                    else if ([rawAction isKindOfClass:NSValue.class])
-                        action = (SEL)[(NSValue *)rawAction pointerValue];
-                    id object = [pair valueForKey:@"target"];
-                    if (!action || !object ||
-                        ![object respondsToSelector:action])
-                        continue;
-                    // 部分 handler 會檢查 gesture.state，觸發前設 Ended，
-                    // 之後還原 Possible，避免影響之後真手勢。
-                    @try {
-                        [gesture setValue:@(UIGestureRecognizerStateEnded)
-                                   forKey:@"state"];
-                    } @catch (__unused NSException *exception) {}
-                    ((void (*)(id, SEL, id))objc_msgSend)(object, action, gesture);
-                    @try {
-                        [gesture setValue:@(UIGestureRecognizerStatePossible)
-                                   forKey:@"state"];
-                    } @catch (__unused NSException *exception) {}
-                    fired = YES;
-                    actions++;
-                    NSString *gname = NSStringFromClass(gesture.class);
-                    if (![gestureClasses containsObject:gname])
-                        [gestureClasses addObject:gname];
-                } @catch (__unused NSException *exception) {}
+// ---- 統一兜底點擊鏈 ----
+// 真機 log：手勢存在（gestureClasses 有值）但「冇可用手勢/targets 空」。
+// 可能原因：gesture.enabled=NO 被舊檢查擋住，或 KVC @"targets" 攞唔到
+// 私有 _targets、pair 嘅 target/action 係 _target/_action ivar。
+// 新鏈逐種方式試，log 講明邊種成功/失敗：
+// 1) 所有手勢（唔查 enabled，targets 多種方式攞）
+// 2) accessibilityActivate  3) UIControl sendActions
+// 4) 直接 touchesBegan/touchesEnded（合成 UITouch 只設 location）
+static id DY778KVCGet(id object, NSArray<NSString *> *keys) {
+    for (NSString *key in keys) {
+        @try {
+            id value = [object valueForKey:key];
+            if (value) return value;
+        } @catch (__unused NSException *exception) {}
+        @try {
+            Ivar ivar = class_getInstanceVariable([object class],
+                [key UTF8String]);
+            if (ivar) {
+                id value = object_getIvar(object, ivar);
+                if (value) return value;
             }
+        } @catch (__unused NSException *exception) {}
+    }
+    return nil;
+}
+static NSArray *DY778GestureTargetPairs(UIGestureRecognizer *gesture) {
+    id targets = DY778KVCGet(gesture, @[@"targets", @"_targets"]);
+    if ([targets isKindOfClass:NSArray.class]) return (NSArray *)targets;
+    if ([targets isKindOfClass:NSSet.class])
+        return [(NSSet *)targets allObjects];
+    return @[];
+}
+static BOOL DY778FireGesturesOnView(UIView *view, NSString *what) {
+    BOOL fired = NO;
+    for (UIGestureRecognizer *gesture in view.gestureRecognizers ?: @[]) {
+        NSArray *pairs = DY778GestureTargetPairs(gesture);
+        DY778PatrolLog([NSString stringWithFormat:
+            @"手勢檢查 %@（%@ 手勢 %@ enabled=%d targets=%lu）", what,
+            NSStringFromClass(view.class), NSStringFromClass(gesture.class),
+            gesture.enabled, (unsigned long)pairs.count]);
+        for (id pair in pairs) {
+            @try {
+                id rawAction = DY778KVCGet(pair, @[@"action", @"_action"]);
+                SEL action = NULL;
+                if ([rawAction isKindOfClass:NSString.class])
+                    action = NSSelectorFromString((NSString *)rawAction);
+                else if ([rawAction isKindOfClass:NSValue.class])
+                    action = (SEL)[(NSValue *)rawAction pointerValue];
+                id object = DY778KVCGet(pair, @[@"target", @"_target"]);
+                if (!action || !object ||
+                    ![object respondsToSelector:action]) continue;
+                @try {
+                    [gesture setValue:@(UIGestureRecognizerStateEnded)
+                               forKey:@"state"];
+                } @catch (__unused NSException *exception) {}
+                ((void (*)(id, SEL, id))objc_msgSend)(object, action, gesture);
+                @try {
+                    [gesture setValue:@(UIGestureRecognizerStatePossible)
+                               forKey:@"state"];
+                } @catch (__unused NSException *exception) {}
+                fired = YES;
+            } @catch (__unused NSException *exception) {}
         }
-    } @catch (__unused NSException *exception) {}
+    }
     if (fired)
         DY778PatrolLog([NSString stringWithFormat:
-            @"手勢觸發 %@（%@，%ld 個動作，手勢 %@）", what,
-            NSStringFromClass(view.class), (long)actions,
-            [gestureClasses componentsJoinedByString:@","]]);
+            @"點擊成功[手勢] %@（%@）", what, NSStringFromClass(view.class)]);
     return fired;
 }
-// 由元素向上搵第一個有手勢嘅祖先並觸發（最多 maxLevels 層）。
-static BOOL DY778FireTapGesturesUpwards(UIView *view, UIWindow *window,
-                                        NSString *what, NSInteger maxLevels) {
-    UIView *ancestor = view;
-    for (NSInteger level = 0; ancestor && ancestor != window &&
-         level < maxLevels; level++) {
-        if (DY778FireTapGestures(ancestor, what)) return YES;
-        ancestor = ancestor.superview;
+static BOOL DY778AccessibilityTap(UIView *view, NSString *what) {
+    @try {
+        if ([view respondsToSelector:@selector(accessibilityActivate)] &&
+            [view accessibilityActivate]) {
+            DY778PatrolLog([NSString stringWithFormat:
+                @"點擊成功[accessibilityActivate] %@（%@）", what,
+                NSStringFromClass(view.class)]);
+            return YES;
+        }
+    } @catch (__unused NSException *exception) {}
+    return NO;
+}
+static BOOL DY778TouchTap(UIView *view, NSString *what) {
+    // 合成 UITouch：只設 location（_setLocationInWindow 真機存在），
+    // 唔靠缺失嘅 _setWindow/_setPhase/_addTouch。
+    @try {
+        UITouch *touch = [[UITouch alloc] init];
+        UIWindow *window = view.window;
+        CGPoint center = CGPointMake(CGRectGetMidX(view.bounds),
+                                     CGRectGetMidY(view.bounds));
+        CGPoint inWindow = [view convertPoint:center toView:window];
+        SEL setLoc = NSSelectorFromString(@"_setLocationInWindow:resetPrevious:");
+        if ([touch respondsToSelector:setLoc])
+            ((void (*)(id, SEL, CGPoint, BOOL))objc_msgSend)(
+                touch, setLoc, inWindow, YES);
+        SEL setView = NSSelectorFromString(@"_setView:");
+        if ([touch respondsToSelector:setView])
+            ((void (*)(id, SEL, id))objc_msgSend)(touch, setView, view);
+        @try { [touch setValue:view forKey:@"view"]; }
+        @catch (__unused NSException *exception) {}
+        @try { [touch setValue:@(UITouchPhaseBegan) forKey:@"phase"]; }
+        @catch (__unused NSException *exception) {}
+        @try { [touch setValue:@(CACurrentMediaTime()) forKey:@"timestamp"]; }
+        @catch (__unused NSException *exception) {}
+        NSSet<UITouch *> *set = [NSSet setWithObject:touch];
+        for (UIGestureRecognizer *gesture in view.gestureRecognizers ?: @[]) {
+            @try { [gesture touchesBegan:set withEvent:nil]; }
+            @catch (__unused NSException *exception) {}
+        }
+        [view touchesBegan:set withEvent:nil];
+        @try { [touch setValue:@(UITouchPhaseEnded) forKey:@"phase"]; }
+        @catch (__unused NSException *exception) {}
+        for (UIGestureRecognizer *gesture in view.gestureRecognizers ?: @[]) {
+            @try { [gesture touchesEnded:set withEvent:nil]; }
+            @catch (__unused NSException *exception) {}
+        }
+        [view touchesEnded:set withEvent:nil];
+        DY778PatrolLog([NSString stringWithFormat:
+            @"點擊嘗試[touches] %@（%@，%.0f,%.0f）", what,
+            NSStringFromClass(view.class), inWindow.x, inWindow.y]);
+        return YES;
+    } @catch (NSException *exception) {
+        DY778PatrolLog([NSString stringWithFormat:
+            @"點擊失敗[touches] %@（%@，exception %@）", what,
+            NSStringFromClass(view.class), exception.name ?: @"?"]);
+        return NO;
     }
+}
+// 方法優先逐層試：手勢 → accessibility → control → touches。
+static BOOL DY778ClickChain(UIView *view, UIWindow *window,
+                            NSString *what, NSInteger maxLevels) {
+    if (!view || ![NSThread isMainThread]) return NO;
+    NSMutableArray<UIView *> *levels = [NSMutableArray array];
+    for (UIView *ancestor = view; ancestor && ancestor != window &&
+         (NSInteger)levels.count < maxLevels; ancestor = ancestor.superview)
+        [levels addObject:ancestor];
+    for (UIView *level in levels)
+        if (DY778FireGesturesOnView(level, what)) return YES;
+    for (UIView *level in levels)
+        if (DY778AccessibilityTap(level, what)) return YES;
+    for (UIView *level in levels) {
+        if ([level isKindOfClass:UIControl.class] &&
+            [(UIControl *)level isEnabled]) {
+            [(UIControl *)level
+                sendActionsForControlEvents:UIControlEventTouchUpInside];
+            DY778PatrolLog([NSString stringWithFormat:
+                @"點擊成功[sendActions] %@（%@）", what,
+                NSStringFromClass(level.class)]);
+            return YES;
+        }
+    }
+    for (UIView *level in levels)
+        if (DY778TouchTap(level, what)) return YES;
+    DY778LastTapFailReason = @"手勢/accessibility/control/touches 全部失敗";
     DY778PatrolLog([NSString stringWithFormat:
-        @"手勢觸發失敗（%@，%@ 向上 %ld 層冇可用手勢）", what,
+        @"點擊失敗[全部] %@（%@ 向上 %ld 層）", what,
         NSStringFromClass(view.class), (long)maxLevels]);
     return NO;
+}
+static BOOL DY778TapJoinTarget(UIView *target) {
+    DY778LastTapFailReason = nil;
+    UIWindow *window = target.window;
+    BOOL ok = DY778ClickChain(target, window, @"一键参与/点击", 6);
+    if (!ok && !DY778LastTapFailReason)
+        DY778LastTapFailReason = @"點擊鏈失敗";
+    return ok;
+}
+static BOOL DY778FireTapGesturesUpwards(UIView *view, UIWindow *window,
+                                        NSString *what, NSInteger maxLevels) {
+    return DY778ClickChain(view, window, what, maxLevels);
 }
 
 
@@ -378,9 +410,7 @@ static BOOL DY778UIDumpIsTappable(UIView *view) {
     if ([view isKindOfClass:UICollectionViewCell.class] ||
         [view isKindOfClass:UITableViewCell.class]) return YES;
     if ((view.accessibilityTraits & UIAccessibilityTraitButton) != 0) return YES;
-    for (UIGestureRecognizer *gesture in view.gestureRecognizers ?: @[])
-        if (gesture.enabled)
-            return YES;
+    if (view.gestureRecognizers.count) return YES;
     return NO;
 }
 static NSString *DY778UIDumpDescribe(UIView *view, UIWindow *window, NSString *tag) {
@@ -489,15 +519,11 @@ static void DY778FindTappable(UIView *view, UIWindow *window,
         for (UIView *ancestor = view; ancestor && ancestor != window;
              ancestor = ancestor.superview) {
             BOOL tappable = [ancestor isKindOfClass:UIControl.class];
-            if (!tappable)
-                for (UIGestureRecognizer *gesture in ancestor.gestureRecognizers)
-                    if (gesture.enabled)
-                        tappable = YES;
+            if (!tappable && ancestor.gestureRecognizers.count)
+                tappable = YES;
             if (tappable) { target = ancestor; break; }
         }
-        BOOL enabled = ![target isKindOfClass:UIControl.class] ||
-            [(UIControl *)target isEnabled];
-        if (enabled && DY778ViewVisibleOnScreen(target, window) &&
+        if (DY778ViewVisibleOnScreen(target, window) &&
             ![out containsObject:target])
             [out addObject:target];
         return;
@@ -612,9 +638,7 @@ static void DY778CollectMatching(UIView *view, UIWindow *window,
         DY778CollectMatching(sub, window, match, out, budget, exclude);
 }
 static BOOL DY778ViewHasTapGesture(UIView *view) {
-    for (UIGestureRecognizer *gesture in view.gestureRecognizers ?: @[])
-        if (gesture.enabled)
-            return YES;
+    if (view.gestureRecognizers.count) return YES;
     return NO;
 }
 // 放大鏡：label=搜索、frame x>300 y<120；優先 AWEHPDiscoverFeedEntranceView
