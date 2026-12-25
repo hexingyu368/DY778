@@ -97,6 +97,7 @@ NSDictionary *DY778DefaultValues(void) {
         @"luckyFilter.enabled": @NO, @"luckyFilter.minValue": @0, @"luckyFilter.minRemaining": @0,
         @"luckyFilter.maxRemaining": @0, @"luckyFilter.blacklist": @"", @"luckyFilter.timing": @NO,
         @"luckyFilter.searchEnabled": @NO, @"luckyFilter.searchKeywords": @"",
+        @"luckyFilter.patrolKeyword": @"渔具直播间",
         @"luckyFilter.staySeconds": @10, @"luckyFilter.switchInterval": @2,
         @"searchCapture.enabled": @NO,
         @"redEnvelope.haptics": @YES, @"redEnvelope.compact": @YES, @"redEnvelope.notifyResult": @YES,

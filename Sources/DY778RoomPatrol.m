@@ -8,6 +8,8 @@
 typedef NS_ENUM(NSInteger, DY778PatrolState) {
     DY778PatrolIdle, DY778PatrolPick, DY778PatrolEntering,
     DY778PatrolInRoom, DY778PatrolReturning, DY778PatrolScrolling,
+    // 自动搜索三步：开放大镜 → 填巡房搜索词提交 → 点直播分页。
+    DY778PatrolSearchOpen, DY778PatrolSearchFill, DY778PatrolSearchLiveTab,
 };
 
 @interface DY778RoomPatrol : NSObject
@@ -30,6 +32,9 @@ typedef NS_ENUM(NSInteger, DY778PatrolState) {
 @property(nonatomic) NSInteger standaloneJoinAbsentTicks;
 @property(nonatomic, strong) NSTimer *joinTimer;
 @property(nonatomic, copy) NSString *statusText;
+@property(nonatomic) NSInteger searchAttempts;
+@property(nonatomic) BOOL liveTabTapped;
+@property(nonatomic) NSTimeInterval lastSearchTapAt;
 + (instancetype)shared;
 @end
 
@@ -220,6 +225,147 @@ static BOOL DY778TapJoinTarget(UIView *target) {
     return NO;
 }
 
+
+// ---- 自动搜索巡房：UI 模仿手动，唔用接口 ----
+// 付费防護：文案含購買類字樣嘅元素一律唔撳（同自動撳福袋掣一致）。
+static BOOL DY778PatrolTextIsPaid(NSString *text) {
+    NSString *normalized = DY778JoinNormalizedText(text);
+    for (NSString *bad in @[@"购买", @"下单", @"支付", @"充值", @"钻石"])
+        if ([normalized containsString:bad]) return YES;
+    return NO;
+}
+static NSArray<NSString *> *DY778PatrolTextsOf(UIView *view) {
+    NSMutableArray<NSString *> *texts = [NSMutableArray array];
+    if (view.accessibilityLabel.length) [texts addObject:view.accessibilityLabel];
+    if ([view isKindOfClass:UIButton.class]) {
+        NSString *title = [(UIButton *)view titleForState:UIControlStateNormal];
+        if (title.length) [texts addObject:title];
+        if (((UIButton *)view).titleLabel.text.length)
+            [texts addObject:((UIButton *)view).titleLabel.text];
+    }
+    if ([view isKindOfClass:UILabel.class] && [(UILabel *)view text].length)
+        [texts addObject:[(UILabel *)view text]];
+    return texts;
+}
+// 搵文案命中 predicate 嘅可點擊元素（向上搵最近 UIControl/tap 手勢祖先）。
+static void DY778FindTappable(UIView *view, UIWindow *window,
+                              BOOL (^match)(NSString *text),
+                              NSMutableArray<UIView *> *out, NSInteger *budget) {
+    if (*budget <= 0 || out.count >= 8) return;
+    (*budget)--;
+    if (view.hidden || view.alpha <= 0.05) return;
+    BOOL matched = NO;
+    for (NSString *text in DY778PatrolTextsOf(view)) {
+        if (DY778PatrolTextIsPaid(text)) { matched = NO; break; }
+        if (match(text)) matched = YES;
+    }
+    if (matched) {
+        UIView *target = view;
+        for (UIView *ancestor = view; ancestor && ancestor != window;
+             ancestor = ancestor.superview) {
+            BOOL tappable = [ancestor isKindOfClass:UIControl.class];
+            if (!tappable)
+                for (UIGestureRecognizer *gesture in ancestor.gestureRecognizers)
+                    if ([gesture isKindOfClass:UITapGestureRecognizer.class] && gesture.enabled)
+                        tappable = YES;
+            if (tappable) { target = ancestor; break; }
+        }
+        BOOL enabled = ![target isKindOfClass:UIControl.class] ||
+            [(UIControl *)target isEnabled];
+        if (enabled && DY778ViewVisibleOnScreen(target, window) &&
+            ![out containsObject:target])
+            [out addObject:target];
+        return;
+    }
+    for (UIView *sub in view.subviews)
+        DY778FindTappable(sub, window, match, out, budget);
+}
+static NSArray<UIView *> *DY778PatrolFind(UIWindow *window, BOOL (^match)(NSString *)) {
+    NSMutableArray<UIView *> *out = [NSMutableArray array];
+    NSInteger budget = 6000;
+    DY778FindTappable(window, window, match, out, &budget);
+    return out;
+}
+// 放大鏡/搜索入口：label 含搜索/search，優先頂部最右；冇 label 就用右上按鈕兜底。
+static UIView *DY778FindSearchEntry(UIWindow *window, UIView *exclude) {
+    NSArray<UIView *> *candidates = DY778PatrolFind(window, ^BOOL(NSString *text) {
+        return [text containsString:@"搜索"] ||
+            [text.lowercaseString containsString:@"search"];
+    });
+    UIView *best = nil; CGFloat bestScore = -1e9;
+    for (UIView *candidate in candidates) {
+        if (candidate == exclude) continue;
+        CGRect frame = [candidate convertRect:candidate.bounds toView:window];
+        if (frame.origin.y > 200) continue; // 入口喺頂部
+        CGFloat score = frame.origin.x - frame.origin.y;
+        if (score > bestScore) { bestScore = score; best = candidate; }
+    }
+    if (best) return best;
+    // 兜底：右上區域最右嘅按鈕（放大鏡通常喺度）。
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:window];
+    NSInteger budget = 6000;
+    while (stack.count && budget-- > 0) {
+        UIView *view = stack.lastObject; [stack removeLastObject];
+        if ([view isKindOfClass:UIButton.class] && view != exclude &&
+            DY778ViewVisibleOnScreen(view, window)) {
+            CGRect frame = [view convertRect:view.bounds toView:window];
+            BOOL paid = NO;
+            for (NSString *text in DY778PatrolTextsOf(view))
+                if (DY778PatrolTextIsPaid(text)) paid = YES;
+            if (!paid && frame.origin.y < 160 &&
+                frame.origin.x > window.bounds.size.width - 90 &&
+                frame.size.width >= 24 && frame.size.width <= 80 &&
+                frame.size.height >= 24 && frame.size.height <= 80) {
+                CGFloat score = frame.origin.x - frame.origin.y;
+                if (score > bestScore) { bestScore = score; best = view; }
+            }
+        }
+        [stack addObjectsFromArray:view.subviews];
+    }
+    return best;
+}
+// 搜索框：UISearchBar 優先，其次 placeholder 含搜索/搜嘅 UITextField，再其次頂部第一個輸入框。
+static UIView *DY778FindSearchField(UIWindow *window) {
+    UIView *field = nil; UIView *topField = nil;
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:window];
+    NSInteger budget = 6000;
+    while (stack.count && budget-- > 0) {
+        UIView *view = stack.lastObject; [stack removeLastObject];
+        if (view.hidden || view.alpha <= 0.05) continue;
+        if ([view isKindOfClass:UISearchBar.class] &&
+            DY778ViewVisibleOnScreen(view, window)) return view;
+        if ([view isKindOfClass:UITextField.class] &&
+            DY778ViewVisibleOnScreen(view, window)) {
+            UITextField *textField = (UITextField *)view;
+            NSString *hint = textField.placeholder ?: @"";
+            CGRect frame = [view convertRect:view.bounds toView:window];
+            if ([hint containsString:@"搜索"] || [hint containsString:@"搜"])
+                field = view;
+            else if (!topField && frame.origin.y < 220)
+                topField = view;
+        }
+        [stack addObjectsFromArray:view.subviews];
+    }
+    return field ?: topField;
+}
+static NSString *DY778SearchFieldText(UIView *field) {
+    if ([field isKindOfClass:UISearchBar.class]) return [(UISearchBar *)field text] ?: @"";
+    if ([field isKindOfClass:UITextField.class]) return [(UITextField *)field text] ?: @"";
+    return @"";
+}
+// 「直播」分頁標籤：文案去空白後等於直播，喺畫面上半部。
+static UIView *DY778FindLiveTab(UIWindow *window, UIView *exclude) {
+    NSArray<UIView *> *candidates = DY778PatrolFind(window, ^BOOL(NSString *text) {
+        return [DY778JoinNormalizedText(text) isEqual:@"直播"];
+    });
+    for (UIView *candidate in candidates) {
+        if (candidate == exclude) continue;
+        CGRect frame = [candidate convertRect:candidate.bounds toView:window];
+        if (frame.origin.y < window.bounds.size.height * 0.5) return candidate;
+    }
+    return nil;
+}
+
 @implementation DY778RoomPatrol
 + (instancetype)shared {
     static DY778RoomPatrol *instance;
@@ -279,63 +425,167 @@ static BOOL DY778TapJoinTarget(UIView *target) {
     if (self.state != DY778PatrolIdle) { [self stopWithReason:@"用户停止"]; return; }
     [self start];
 }
-- (void)fillKeywordIfNeeded:(UIWindow *)window {
-    NSString *keywords = DY778String(@"luckyFilter.searchKeywords");
-    NSString *first = [[keywords componentsSeparatedByCharactersInSet:
-        [NSCharacterSet characterSetWithCharactersInString:@",，、;；"]] firstObject];
-    first = [first stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (!first.length) return;
-    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:window];
-    while (stack.count) {
-        UIView *view = stack.lastObject; [stack removeLastObject];
-        if ([view isKindOfClass:UISearchBar.class]) {
-            UISearchBar *bar = (UISearchBar *)view;
-            if (!bar.text.length) {
-                bar.text = first;
-                if ([bar.delegate respondsToSelector:@selector(searchBarSearchButtonClicked:)])
-                    [bar.delegate searchBarSearchButtonClicked:bar];
-                DY778PatrolLog([NSString stringWithFormat:@"已填入搜索关键词：%@", first]);
-            }
-            return;
-        }
-        if ([view isKindOfClass:UITextField.class]) {
-            UITextField *field = (UITextField *)view;
-            NSString *hint = field.placeholder ?: @"";
-            if (!field.text.length && ([hint containsString:@"搜索"] || [hint containsString:@"搜"])) {
-                field.text = first;
-                [field sendActionsForControlEvents:UIControlEventEditingChanged];
-                if ([field.delegate respondsToSelector:@selector(textFieldShouldReturn:)])
-                    [field.delegate textFieldShouldReturn:field];
-                DY778PatrolLog([NSString stringWithFormat:@"已填入搜索关键词：%@", first]);
-                return;
-            }
-        }
-        [stack addObjectsFromArray:view.subviews];
-    }
+- (NSString *)patrolKeyword {
+    NSString *keyword = DY778String(@"luckyFilter.patrolKeyword") ?: @"";
+    return [keyword stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+- (void)beginPatrolWithList:(UIScrollView *)list {
+    self.listView = list;
+    self.listController = DY778TopController();
+    self.state = DY778PatrolPick;
+    self.stateSince = CACurrentMediaTime();
+    [self setStatus:@"巡房中"];
+    DY778PatrolLog(@"开始巡房（由第一间开始）");
+    DY778Toast(@"开始巡房：逐间进入，点红色按钮停止");
+}
+- (void)failSearchStep:(NSString *)step {
+    // 每步失敗講明卡邊步，停低唔亂撳。
+    [self stopWithReason:[NSString stringWithFormat:@"自动搜索卡在%@，已停止", step]];
 }
 - (void)start {
     UIWindow *window = DY778ActiveWindow();
     if (!window) { DY778Toast(@"找不到当前窗口"); return; }
-    [self fillKeywordIfNeeded:window];
-    UIScrollView *list = DY778LargestList(window);
-    if (!list) {
-        DY778Toast(@"请先手动搜索关键词并进入直播列表页，再点开始巡房");
-        DY778PatrolLog(@"开始失败：当前页找不到直播列表");
-        return;
-    }
-    self.listView = list;
-    self.listController = DY778TopController();
     [self.visited removeAllObjects];
     self.roomsVisited = 0;
     self.scrollRounds = 0;
-    self.state = DY778PatrolPick;
-    self.stateSince = CACurrentMediaTime();
-    [self setStatus:@"巡房中"];
-    DY778PatrolLog(@"开始巡房");
-    DY778Toast(@"开始巡房：逐间进入，点红色按钮停止");
+    self.searchAttempts = 0;
+    self.liveTabTapped = NO;
+    NSString *keyword = [self patrolKeyword];
+    UIScrollView *list = DY778LargestList(window);
+    // 已喺直播列表頁：搜索框已有巡房搜索詞且有列表，跳過搜索直接巡房。
+    UIView *field = DY778FindSearchField(window);
+    BOOL alreadyList = list && field &&
+        [DY778SearchFieldText(field) containsString:keyword] && keyword.length;
     [self.timer invalidate];
     self.timer = [NSTimer scheduledTimerWithTimeInterval:1.0 target:self
         selector:@selector(tick) userInfo:nil repeats:YES];
+    if (alreadyList || !keyword.length) {
+        if (!list) {
+            [self.timer invalidate]; self.timer = nil;
+            DY778Toast(@"请先进入直播列表页，或在设置填写巡房搜索词");
+            DY778PatrolLog(@"开始失败：无巡房搜索词且当前页找不到直播列表");
+            return;
+        }
+        [self beginPatrolWithList:list];
+        return;
+    }
+    // 自動搜索流程由 tick 狀態機行，每步等最多 5 秒重試。
+    self.state = DY778PatrolSearchOpen;
+    self.stateSince = CACurrentMediaTime();
+    [self setStatus:[NSString stringWithFormat:@"自动搜索「%@」中", keyword]];
+    DY778PatrolLog([NSString stringWithFormat:@"自动搜索开始：%@", keyword]);
+    DY778Toast([NSString stringWithFormat:@"自动搜索「%@」并进入直播列表", keyword]);
+    [self tick];
+}
+// 自動搜索三步，每 tick（1 秒）試一次，每步 5 秒未成功就停低講明。
+- (void)searchTick:(NSTimeInterval)now {
+    UIWindow *window = DY778ActiveWindow();
+    if (!window) { [self failSearchStep:@"找当前窗口"]; return; }
+    NSString *keyword = [self patrolKeyword];
+    BOOL timedOut = now - self.stateSince >= 5;
+    switch (self.state) {
+        case DY778PatrolSearchOpen: {
+            // 已有搜索框（可能已喺搜索頁）就直接下一步。
+            if (DY778FindSearchField(window)) {
+                self.state = DY778PatrolSearchFill;
+                self.stateSince = now; self.searchAttempts = 0;
+                return;
+            }
+            // 撳完等 2 秒畀搜索頁出嚟先再撳，避免重複開關。
+            if (self.searchAttempts > 0 && now - self.lastSearchTapAt < 2) return;
+            UIView *entry = DY778FindSearchEntry(window, self.button);
+            if (entry && DY778TapJoinTarget(entry)) {
+                self.searchAttempts++;
+                self.lastSearchTapAt = now;
+                DY778PatrolLog([NSString stringWithFormat:
+                    @"已点搜索入口（%@，第 %ld 次）",
+                    NSStringFromClass(entry.class), (long)self.searchAttempts]);
+                return;
+            }
+            if (timedOut) [self failSearchStep:@"打开放大镜/搜索入口"];
+            return;
+        }
+        case DY778PatrolSearchFill: {
+            UIView *field = DY778FindSearchField(window);
+            if (!field) {
+                if (timedOut) [self failSearchStep:@"找搜索框"];
+                return;
+            }
+            if (self.searchAttempts == 0) {
+                self.searchAttempts++;
+                @try {
+                    if ([field isKindOfClass:UISearchBar.class]) {
+                        UISearchBar *bar = (UISearchBar *)field;
+                        [bar becomeFirstResponder];
+                        bar.text = keyword;
+                        if ([bar.delegate respondsToSelector:@selector(searchBar:textDidChange:)])
+                            [bar.delegate searchBar:bar textDidChange:keyword];
+                        if ([bar.delegate respondsToSelector:@selector(searchBarSearchButtonClicked:)])
+                            [bar.delegate searchBarSearchButtonClicked:bar];
+                    } else {
+                        UITextField *textField = (UITextField *)field;
+                        [textField becomeFirstResponder];
+                        textField.text = keyword;
+                        [textField sendActionsForControlEvents:UIControlEventEditingChanged];
+                        if ([textField.delegate respondsToSelector:@selector(textFieldShouldReturn:)])
+                            [textField.delegate textFieldShouldReturn:textField];
+                    }
+                } @catch (__unused NSException *exception) {}
+                DY778PatrolLog([NSString stringWithFormat:@"已填入巡房搜索词：%@", keyword]);
+                return;
+            }
+            // 已填詞：搵「搜索」掣補撳一次（return 可能未觸發），
+            // 見到直播分頁或列表就轉下一步。
+            if (DY778FindLiveTab(window, self.button) || DY778LargestList(window)) {
+                self.state = DY778PatrolSearchLiveTab;
+                self.stateSince = now; self.searchAttempts = 0;
+                return;
+            }
+            if (self.searchAttempts == 1 && now - self.stateSince >= 2) {
+                self.searchAttempts++;
+                NSArray<UIView *> *buttons = DY778PatrolFind(window, ^BOOL(NSString *text) {
+                    return [DY778JoinNormalizedText(text) isEqual:@"搜索"];
+                });
+                for (UIView *button in buttons) {
+                    if (button == self.button || button == field) continue;
+                    if (DY778TapJoinTarget(button)) {
+                        DY778PatrolLog(@"已点搜索按钮提交");
+                        break;
+                    }
+                }
+                return;
+            }
+            if (timedOut) [self failSearchStep:@"填词后提交搜索"];
+            return;
+        }
+        case DY778PatrolSearchLiveTab: {
+            if (!self.liveTabTapped) {
+                UIView *tab = DY778FindLiveTab(window, self.button);
+                if (tab) {
+                    if (DY778TapJoinTarget(tab)) {
+                        self.liveTabTapped = YES;
+                        self.stateSince = now;
+                        DY778PatrolLog(@"已点直播分页");
+                        return;
+                    }
+                    if (timedOut) [self failSearchStep:@"点击直播分页"];
+                    return;
+                }
+                if (timedOut) [self failSearchStep:@"找直播分页标签"];
+                return;
+            }
+            UIScrollView *list = DY778LargestList(window);
+            if (list) {
+                // 等列表有卡片先開始，唔好空列表即刻上拉。
+                self.listView = list;
+                if (self.visibleCells.count) { [self beginPatrolWithList:list]; return; }
+            }
+            if (timedOut) [self failSearchStep:@"等直播列表加载"];
+            return;
+        }
+        default: return;
+    }
 }
 - (void)stopWithReason:(NSString *)reason {
     if (self.state == DY778PatrolIdle) return;
@@ -415,6 +665,11 @@ static BOOL DY778TapJoinTarget(UIView *target) {
     if (self.button.superview) [self.button.superview bringSubviewToFront:self.button];
     switch (self.state) {
         case DY778PatrolIdle: return;
+        case DY778PatrolSearchOpen:
+        case DY778PatrolSearchFill:
+        case DY778PatrolSearchLiveTab:
+            [self searchTick:now];
+            return;
         case DY778PatrolPick: {
             if (!self.listView.window) { [self stopWithReason:@"列表页已离开"]; return; }
             for (UIView *cell in self.visibleCells) {
@@ -599,5 +854,5 @@ NSString *DY778RoomPatrolStatus(void) {
 void DY778RoomPatrolToggleButton(void) {
     BOOL enabled = !DY778Bool(@"luckyFilter.searchEnabled");
     DY778Set(@"luckyFilter.searchEnabled", @(enabled));
-    DY778Toast(enabled ? @"巡房按钮已显示：去直播列表页点「开始巡房」" : @"巡房按钮已隐藏");
+    DY778Toast(enabled ? @"巡房按钮已显示：点「开始巡房」自动搜索巡房" : @"巡房按钮已隐藏");
 }

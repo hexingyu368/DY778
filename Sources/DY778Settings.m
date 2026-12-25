@@ -116,10 +116,10 @@ static NSDictionary *DY778LuckyFilterSection(void) {
         DY778Row(@"关键词黑名单", @"逗号分隔，命中奖品名或主播名跳过", @"text", @"luckyFilter.blacklist", @"nosign")]);
 }
 static NSDictionary *DY778LuckySearchSection(void) {
-    return DY778Section(@"自动巡房（UI自动化）", @"用法：先手动搜关键词进入直播列表页，点浮动「开始巡房」逐间进入；没福袋停留设定秒数后返回下一间，有福袋延长停留等自动参与。状态：", @[
-        DY778Row(@"显示巡房按钮", @"开启后在直播列表页点浮动按钮开始/停止", @"switch", @"luckyFilter.searchEnabled", @"magnifyingglass"),
+    return DY778Section(@"自动巡房（UI自动化）", @"用法：点浮动「开始巡房」自动打开搜索、填巡房搜索词、点直播分页，再逐间进入；已在直播列表页则直接巡房。没福袋停留设定秒数后返回下一间，有福袋延长停留等自动参与。状态：", @[
+        DY778Row(@"显示巡房按钮", @"开启后点浮动按钮开始/停止自动搜索巡房", @"switch", @"luckyFilter.searchEnabled", @"magnifyingglass"),
         DY778Row(@"巡房状态", DY778RoomPatrolStatus(), @"action", @"roomPatrol.toggle", @"play.circle"),
-        DY778Row(@"搜索关键词", @"逗号分隔；开始时尝试填入搜索框", @"text", @"luckyFilter.searchKeywords", @"text.magnifyingglass"),
+        DY778Row(@"巡房搜索词", @"自动搜索的直播间关键词，与福袋关键词分开，默认渔具直播间", @"text", @"luckyFilter.patrolKeyword", @"text.magnifyingglass"),
         DY778Row(@"每房停留秒数", @"没福袋时停留秒数，默认10", @"number", @"luckyFilter.staySeconds", @"clock"),
         DY778Row(@"换房间隔秒数", @"返回列表后等待秒数", @"number", @"luckyFilter.switchInterval", @"arrow.triangle.2.circlepath"),
         DY778Row(@"搜索抓包模式", @"开启后手动搜索并点直播分页面，记录接口供开发接通", @"switch", @"searchCapture.enabled", @"record.circle"),
