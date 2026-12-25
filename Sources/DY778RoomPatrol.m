@@ -40,7 +40,8 @@ typedef NS_ENUM(NSInteger, DY778PatrolState) {
 @property(nonatomic, weak) UIView *currentCardView;
 @property(nonatomic) BOOL currentIsLynxCard;
 // Lynx 卡逐種方法重試：第幾次（1 accessibility 本身、2 accessibility
-// 祖先、3 手勢、4 sendActions）；identity 用嚟喺卡被回收時重新搵返。
+// 祖先、3 手勢、4 sendActions、5 Lynx觸摸派發）；identity 用嚟喺卡被
+// 回收時重新搵返。
 @property(nonatomic) NSInteger cardTapAttempt;
 @property(nonatomic, copy) NSString *currentCardIdentity;
 + (instancetype)shared;
@@ -360,6 +361,167 @@ static BOOL DY778ClickChainMethod(UIView *view, UIWindow *window,
 static BOOL DY778ClickChain(UIView *view, UIWindow *window,
                             NSString *what, NSInteger maxLevels) {
     return DY778ClickChainMethod(view, window, what, maxLevels, -1);
+}
+// 第 5 種入房方法「Lynx觸摸派發」：真機 1.1-27 四種方法都入唔到房，
+// LynxView 上嘅 LynxTouchHandler targets=0，靠真觸摸座標做 Lynx 內部
+// hit-test。合成 UITouch 設 window 座標後，直接派發 touchesBegan/Ended
+// 畀 handler 同 LynxView 本身。每步 @try + log，閃退都知死喺邊步；
+// 唔用 object_getIvar 讀非 object（1.1-24 閃退源頭）。
+static BOOL DY778LynxTouchDispatch(UIView *card, UIWindow *window) {
+    if (!card || !window || ![NSThread isMainThread]) {
+        DY778PatrolLog(@"Lynx触摸派发失败：卡片/窗口为空或不在主线程");
+        return NO;
+    }
+    // 向上搵 LynxView 祖先同佢上面嘅 LynxTouchHandler 手勢。
+    UIView *lynxView = nil;
+    UIGestureRecognizer *handler = nil;
+    NSInteger level = 0;
+    for (UIView *ancestor = card; ancestor && ancestor != window &&
+         level < 12; ancestor = ancestor.superview, level++) {
+        NSString *className = NSStringFromClass(ancestor.class);
+        if (!lynxView && [className containsString:@"LynxView"] &&
+            ![className containsString:@"UILynxView"])
+            lynxView = ancestor;
+        for (UIGestureRecognizer *gesture in
+             ancestor.gestureRecognizers ?: @[]) {
+            if ([NSStringFromClass(gesture.class)
+                    containsString:@"LynxTouchHandler"]) {
+                handler = gesture;
+                if (!lynxView) lynxView = ancestor;
+                break;
+            }
+        }
+        if (handler && lynxView) break;
+    }
+    if (!lynxView) lynxView = card.superview ?: card;
+    DY778PatrolLog([NSString stringWithFormat:
+        @"Lynx触摸派发：LynxView=%@ handler=%@",
+        NSStringFromClass(lynxView.class),
+        handler ? NSStringFromClass(handler.class) : @"未找到"]);
+    // 觸摸座標（window 座標）：卡片元素中心。頭像元素中心撳落去可能
+    // 跳主播主頁，所以頭像卡改用封面區位置（頭像下方、畫面中央），
+    // 並夾喺畫面內；非頭像元素用返元素中心。
+    CGRect frame = [card convertRect:card.bounds toView:window];
+    CGPoint point = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
+    if ([(card.accessibilityLabel ?: @"") containsString:@"头像"]) {
+        point = CGPointMake(window.bounds.size.width / 2,
+                            CGRectGetMidY(frame) + 220);
+        point.y = MIN(point.y, window.bounds.size.height - 60);
+        point.y = MAX(point.y, 140);
+    }
+    DY778PatrolLog([NSString stringWithFormat:
+        @"Lynx触摸派发坐标：%.0f,%.0f（卡片 frame=%.0f,%.0f,%.0f,%.0f）",
+        point.x, point.y, frame.origin.x, frame.origin.y,
+        frame.size.width, frame.size.height]);
+    UITouch *touch = nil;
+    @try { touch = [[UITouch alloc] init]; }
+    @catch (NSException *exception) {
+        DY778PatrolLog([NSString stringWithFormat:
+            @"Lynx触摸派发失败：创建 UITouch exception=%@", exception.name]);
+        return NO;
+    }
+    if (!touch) {
+        DY778PatrolLog(@"Lynx触摸派发失败：UITouch 为空");
+        return NO;
+    }
+    SEL locationSelector =
+        NSSelectorFromString(@"_setLocationInWindow:resetPrevious:");
+    if ([touch respondsToSelector:locationSelector]) {
+        @try {
+            ((void (*)(id, SEL, CGPoint, BOOL))objc_msgSend)(
+                touch, locationSelector, point, YES);
+            DY778PatrolLog(@"Lynx触摸派发：已设触摸坐标");
+        } @catch (NSException *exception) {
+            DY778PatrolLog([NSString stringWithFormat:
+                @"Lynx触摸派发：设坐标 exception=%@", exception.name]);
+        }
+    } else {
+        DY778PatrolLog(@"Lynx触摸派发：_setLocationInWindow 不存在，坐标可能为零");
+    }
+    // KVC 設 view/window/phase/timestamp/tapCount，逐個 @try，失敗只記 log。
+    NSArray<NSArray *> *touchValues = @[
+        @[@"view", lynxView],
+        @[@"window", window],
+        @[@"phase", @(UITouchPhaseBegan)],
+        @[@"timestamp", @(CACurrentMediaTime())],
+        @[@"tapCount", @(1)],
+    ];
+    for (NSArray *pair in touchValues) {
+        @try { [touch setValue:pair[1] forKey:pair[0]]; }
+        @catch (NSException *exception) {
+            DY778PatrolLog([NSString stringWithFormat:
+                @"Lynx触摸派发：KVC %@ exception=%@", pair[0],
+                exception.name]);
+        }
+    }
+    id event = nil;
+    @try {
+        event = [[UIApplication sharedApplication] valueForKey:@"_touchesEvent"];
+    } @catch (NSException *exception) {
+        DY778PatrolLog([NSString stringWithFormat:
+            @"Lynx触摸派发：取 _touchesEvent exception=%@", exception.name]);
+    }
+    DY778PatrolLog([NSString stringWithFormat:
+        @"Lynx触摸派发：event=%@",
+        event ? NSStringFromClass([event class]) : @"nil"]);
+    NSSet<UITouch *> *touchSet = [NSSet setWithObject:touch];
+    BOOL dispatched = NO;
+    if (handler) {
+        DY778PatrolLog(@"Lynx触摸派发：派发 handler touchesBegan");
+        @try {
+            [(id)handler touchesBegan:touchSet withEvent:event];
+            dispatched = YES;
+            DY778PatrolLog(@"Lynx触摸派发：handler touchesBegan 成功");
+        } @catch (NSException *exception) {
+            DY778PatrolLog([NSString stringWithFormat:
+                @"Lynx触摸派发：handler touchesBegan exception=%@",
+                exception.name]);
+        }
+        @try { [touch setValue:@(UITouchPhaseEnded) forKey:@"phase"]; }
+        @catch (__unused NSException *exception) {}
+        DY778PatrolLog(@"Lynx触摸派发：派发 handler touchesEnded");
+        @try {
+            [(id)handler touchesEnded:touchSet withEvent:event];
+            dispatched = YES;
+            DY778PatrolLog(@"Lynx触摸派发：handler touchesEnded 成功");
+        } @catch (NSException *exception) {
+            DY778PatrolLog([NSString stringWithFormat:
+                @"Lynx触摸派发：handler touchesEnded exception=%@",
+                exception.name]);
+        }
+    } else {
+        DY778PatrolLog(@"Lynx触摸派发：未找到 LynxTouchHandler，只派发 LynxView");
+    }
+    // 同時派發畀 LynxView 本身（phase 重設返 Began 先）。
+    @try { [touch setValue:@(UITouchPhaseBegan) forKey:@"phase"]; }
+    @catch (__unused NSException *exception) {}
+    DY778PatrolLog([NSString stringWithFormat:
+        @"Lynx触摸派发：派发 %@ touchesBegan",
+        NSStringFromClass(lynxView.class)]);
+    @try {
+        [(id)lynxView touchesBegan:touchSet withEvent:event];
+        dispatched = YES;
+        DY778PatrolLog(@"Lynx触摸派发：LynxView touchesBegan 成功");
+    } @catch (NSException *exception) {
+        DY778PatrolLog([NSString stringWithFormat:
+            @"Lynx触摸派发：LynxView touchesBegan exception=%@",
+            exception.name]);
+    }
+    @try { [touch setValue:@(UITouchPhaseEnded) forKey:@"phase"]; }
+    @catch (__unused NSException *exception) {}
+    DY778PatrolLog([NSString stringWithFormat:
+        @"Lynx触摸派发：派发 %@ touchesEnded",
+        NSStringFromClass(lynxView.class)]);
+    @try {
+        [(id)lynxView touchesEnded:touchSet withEvent:event];
+        dispatched = YES;
+        DY778PatrolLog(@"Lynx触摸派发：LynxView touchesEnded 成功");
+    } @catch (NSException *exception) {
+        DY778PatrolLog([NSString stringWithFormat:
+            @"Lynx触摸派发：LynxView touchesEnded exception=%@",
+            exception.name]);
+    }
+    return dispatched;
 }
 static BOOL DY778TapJoinTarget(UIView *target) {
     DY778LastTapFailReason = nil;
@@ -1270,10 +1432,11 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
         }
     } @catch (__unused NSException *exception) {}
 }
-// Lynx 卡逐種方法入房（仿直播分頁重試）：真機 1.1-26 手勢觸發成功但
-// handler 靠觸摸座標，入唔到房。依次試 accessibility 本身 →
-// accessibility 祖先 → 手勢 → sendActions，每次等 4 秒驗證入房先試
-// 下一種，log 講明邊種方法。回傳點擊有冇派發成功。
+// Lynx 卡逐種方法入房（仿直播分頁重試）：真機 1.1-27 四種方法都入唔
+// 到房，LynxTouchHandler targets=0 靠真觸摸座標。依次試 accessibility
+// 本身 → accessibility 祖先 → 手勢 → sendActions → Lynx觸摸派發，
+// 每次等 4 秒驗證入房先試下一種，log 講明邊種方法。回傳點擊有冇
+// 派發成功。
 - (BOOL)tapCurrentCardAttempt:(NSInteger)attempt window:(UIWindow *)window {
     UIView *card = self.currentCardView;
     if (!card.window && self.currentCardIdentity.length) {
@@ -1287,18 +1450,18 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
             }
     }
     NSArray<NSString *> *methodNames = @[@"accessibility本身",
-        @"accessibility祖先", @"手势", @"sendActions"];
-    NSString *methodName = (attempt >= 1 && attempt <= 4)
+        @"accessibility祖先", @"手势", @"sendActions", @"Lynx触摸派发"];
+    NSString *methodName = (attempt >= 1 && attempt <= 5)
         ? methodNames[attempt - 1] : @"未知";
     if (!card.window) {
         DY778PatrolLog([NSString stringWithFormat:
-            @"点直播卡片第 %ld/4 次（方法 %@）卡片已不在画面，跳过此方法",
+            @"点直播卡片第 %ld/5 次（方法 %@）卡片已不在画面，跳过此方法",
             (long)attempt, methodName]);
         return NO;
     }
     CGRect frame = [card convertRect:card.bounds toView:window];
     DY778PatrolLog([NSString stringWithFormat:
-        @"点直播卡片第 %ld/4 次（方法 %@，%@ label=%@ frame=%.0f,%.0f,%.0f,%.0f）",
+        @"点直播卡片第 %ld/5 次（方法 %@，%@ label=%@ frame=%.0f,%.0f,%.0f,%.0f）",
         (long)attempt, methodName, NSStringFromClass(card.class),
         card.accessibilityLabel ?: @"",
         frame.origin.x, frame.origin.y, frame.size.width, frame.size.height]);
@@ -1313,8 +1476,11 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
         case 3: // 手勢觸發
             tapped = DY778ClickChainMethod(card, window, @"直播卡片", 10, 0);
             break;
-        default: // sendActions
+        case 4: // sendActions
             tapped = DY778ClickChainMethod(card, window, @"直播卡片", 10, 2);
+            break;
+        default: // Lynx觸摸派發（合成 UITouch 座標派發畀 handler/LynxView）
+            tapped = DY778LynxTouchDispatch(card, window);
             break;
     }
     DY778PatrolLog([NSString stringWithFormat:
@@ -1445,9 +1611,10 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
                 return;
             }
             // 點擊無反應：每種方法等 4 秒驗證入房。Lynx 卡依次試
-            // accessibility 本身 → 祖先 → 手勢 → sendActions（共 4 種）；
-            // 標準 cell 再點一次。四種都入唔到先換下一張。
-            NSInteger maxAttempts = self.currentIsLynxCard ? 4 : 2;
+            // accessibility 本身 → 祖先 → 手勢 → sendActions →
+            // Lynx觸摸派發（共 5 種）；標準 cell 再點一次。
+            // 五種都入唔到先換下一張。
+            NSInteger maxAttempts = self.currentIsLynxCard ? 5 : 2;
             if (self.cardTapAttempt < maxAttempts &&
                 now - self.stateSince >= 4 && self.listView.window) {
                 UIWindow *window = DY778ActiveWindow();
@@ -1467,7 +1634,7 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
             if (self.cardTapAttempt >= maxAttempts &&
                 now - self.stateSince >= 4) {
                 DY778PatrolLog(self.currentIsLynxCard
-                    ? @"入房超时（4 种方法都试过），继续下一间"
+                    ? @"入房超时（5 种方法都试过），继续下一间"
                     : @"入房超时，继续下一间");
                 self.currentCardView = nil;
                 self.currentCardIdentity = nil;
