@@ -1,0 +1,51 @@
+workflows:
+  dy778:
+    name: Build DY778
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      vars:
+        THEOS_REVISION: "88506b2c22e9e07dd4ed055f23c9e398a117a2c7"
+        SDK_REVISION: "0222fd5413cf4b9af096f37b4621afa2688572f7"
+    scripts:
+      - name: Install build tools
+        script: |
+          brew install make ldid
+          echo "export PATH=$(brew --prefix make)/libexec/gnubin:$PATH" >> $CM_ENV
+      - name: Prepare Theos and iOS SDK
+        script: |
+          export THEOS="$HOME/dy778-theos"
+          echo "THEOS=$THEOS" >> $CM_ENV
+          git init "$THEOS"
+          git -C "$THEOS" remote add origin https://github.com/roothide/theos.git
+          git -C "$THEOS" fetch --depth=1 origin "$THEOS_REVISION"
+          git -C "$THEOS" checkout --detach FETCH_HEAD
+          git -C "$THEOS" submodule update --init --recursive --depth=1
+          sdk_dir="$HOME/dy778-sdks"
+          git clone --filter=blob:none --no-checkout https://github.com/theos/sdks.git "$sdk_dir"
+          git -C "$sdk_dir" sparse-checkout set iPhoneOS16.5.sdk
+          git -C "$sdk_dir" checkout "$SDK_REVISION"
+          mkdir -p "$THEOS/sdks"
+          cp -R "$sdk_dir/iPhoneOS16.5.sdk" "$THEOS/sdks/"
+      - name: Build package
+        script: |
+          build_time=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')
+          build_dir="$HOME/dy778-build"
+          mkdir -p "$build_dir"
+          cp Makefile control DY778.plist "$build_dir/"
+          cp -R Sources "$build_dir/Sources"
+          cp -R layout "$build_dir/layout"
+          version=$(awk -F': *' '$1 == "Version" { gsub(/\r/, "", $2); print $2; exit }' "$build_dir/control")
+          make -C "$build_dir" package DY778_BUILD_TIME="$build_time" -j"$(sysctl -n hw.ncpu)"
+          mkdir -p packages
+          cp "$build_dir"/packages/*.deb packages/
+          extract_dir="$HOME/dy778-package"
+          mkdir -p "$extract_dir"
+          deb=$(ls "$build_dir"/packages/*.deb | head -1)
+          archive=$(ar -t "$deb" | awk '/^data[.]tar/ { print; exit }')
+          ar -p "$deb" "$archive" | tar -xf - -C "$extract_dir"
+          cp "$extract_dir/var/jb/Library/MobileSubstrate/DynamicLibraries/DY778.dylib" packages/DY778.dylib
+          ls -la packages/
+    artifacts:
+      - packages/*.deb
+      - packages/DY778.dylib
