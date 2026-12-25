@@ -56,6 +56,7 @@
 #import "DY778RedEnvelope.h"
 #import "DY778SuperLucky.h"
 #import "DY778SearchCapture.h"
+#import "DY778RoomPatrol.h"
 #import "DY778UsageNotice.h"
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
@@ -115,11 +116,12 @@ static NSDictionary *DY778LuckyFilterSection(void) {
         DY778Row(@"关键词黑名单", @"逗号分隔，命中奖品名或主播名跳过", @"text", @"luckyFilter.blacklist", @"nosign")]);
 }
 static NSDictionary *DY778LuckySearchSection(void) {
-    return DY778Section(@"自动搜索换房（未接通）", @"搜索接口尚未接通：当前版本代码内没有关键词搜索直播间的接口线索，开启不会自动换房。以下设置先行保存，待接口确认后再启用换房循环（入房路由已具备）。", @[
-        DY778Row(@"启用自动搜索换房", @"未接通，开启暂不生效", @"switch", @"luckyFilter.searchEnabled", @"magnifyingglass"),
-        DY778Row(@"搜索关键词", @"逗号分隔", @"text", @"luckyFilter.searchKeywords", @"text.magnifyingglass"),
-        DY778Row(@"每房停留秒数", @"接通后生效", @"number", @"luckyFilter.staySeconds", @"clock"),
-        DY778Row(@"换房间隔秒数", @"至少5秒，接通后生效", @"number", @"luckyFilter.switchInterval", @"arrow.triangle.2.circlepath"),
+    return DY778Section(@"自动巡房（UI自动化）", @"用法：先手动搜关键词进入直播列表页，点浮动「开始巡房」逐间进入；没福袋停留设定秒数后返回下一间，有福袋延长停留等自动参与。状态：", @[
+        DY778Row(@"显示巡房按钮", @"开启后在直播列表页点浮动按钮开始/停止", @"switch", @"luckyFilter.searchEnabled", @"magnifyingglass"),
+        DY778Row(@"巡房状态", DY778RoomPatrolStatus(), @"action", @"roomPatrol.toggle", @"play.circle"),
+        DY778Row(@"搜索关键词", @"逗号分隔；开始时尝试填入搜索框", @"text", @"luckyFilter.searchKeywords", @"text.magnifyingglass"),
+        DY778Row(@"每房停留秒数", @"没福袋时停留秒数，默认10", @"number", @"luckyFilter.staySeconds", @"clock"),
+        DY778Row(@"换房间隔秒数", @"返回列表后等待秒数", @"number", @"luckyFilter.switchInterval", @"arrow.triangle.2.circlepath"),
         DY778Row(@"搜索抓包模式", @"开启后手动搜索并点直播分页面，记录接口供开发接通", @"switch", @"searchCapture.enabled", @"record.circle"),
         DY778Row(@"查看抓包记录", @"查看、复制或清空脱敏记录", @"action", @"searchCapture.view", @"doc.text.magnifyingglass")]);
 }
@@ -2664,6 +2666,7 @@ static NSString *DY778CommentPreviewIssue(NSString *sample) {
     if ([key isEqualToString:@"redEnvelopeHistory"]) { DY778PresentRedEnvelopeHistory(self); return; }
     if ([key isEqualToString:@"superLuckyHistory"]) { DY778PresentSuperLuckyHistory(self); return; }
     if ([key isEqualToString:@"searchCapture.view"]) { DY778PresentSearchCapture(self); return; }
+    if ([key isEqualToString:@"roomPatrol.toggle"]) { DY778RoomPatrolToggleButton(); [self refresh]; return; }
     if ([key isEqualToString:@"resetSuperLuckyPosition"]) {
         for (NSString *positionKey in @[@"superLucky.entryPosition.portrait", @"superLucky.entryPosition.landscape"])
             [DY778Preferences() removeObjectForKey:positionKey];
