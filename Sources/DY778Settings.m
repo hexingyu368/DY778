@@ -113,7 +113,8 @@ static NSDictionary *DY778LuckyFilterSection(void) {
         DY778Row(@"最低价值", @"钻/抖币/元，0表示不限", @"number", @"luckyFilter.minValue", @"diamond"),
         DY778Row(@"剩余时间下限", @"秒，0表示不限；少于此数跳过", @"number", @"luckyFilter.minRemaining", @"hourglass.bottomhalf.filled"),
         DY778Row(@"剩余时间上限", @"秒，0表示不限；超过则等待", @"number", @"luckyFilter.maxRemaining", @"hourglass.tophalf.filled"),
-        DY778Row(@"关键词黑名单", @"逗号分隔，命中奖品名或主播名跳过", @"text", @"luckyFilter.blacklist", @"nosign")]);
+        DY778Row(@"关键词黑名单", @"逗号分隔，命中奖品名或主播名跳过", @"text", @"luckyFilter.blacklist", @"nosign"),
+        DY778Row(@"关键词白名单", @"逗号分隔，填了只参加奖品名或主播名命中白名单的福袋，黑名单优先", @"text", @"luckyFilter.whitelist", @"checkmark.circle")]);
 }
 static NSDictionary *DY778LuckySearchSection(void) {
     return DY778Section(@"自动巡房（UI自动化）", @"用法：点浮动「开始巡房」自动打开搜索、填巡房搜索词、点直播分页，再逐间进入；已在直播列表页则直接巡房。没福袋停留设定秒数后返回下一间，有福袋延长停留等自动参与。状态：", @[

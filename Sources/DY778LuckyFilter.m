@@ -53,6 +53,20 @@ NSDictionary *DY778LuckyFilterEvaluate(NSString *title, NSString *anchor,
             return @{@"pass": @NO, @"waitSeconds": @0,
                 @"reasonText": [NSString stringWithFormat:@"筛选跳过：命中黑名单关键词「%@」", word]};
     }
+    NSArray<NSString *> *whitelist = DY778FilterKeywords(DY778String(@"luckyFilter.whitelist"));
+    if (whitelist.count) {
+        BOOL hit = NO;
+        for (NSString *word in whitelist) {
+            if ([name rangeOfString:word options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                [host rangeOfString:word options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                hit = YES;
+                break;
+            }
+        }
+        if (!hit)
+            return @{@"pass": @NO, @"waitSeconds": @0,
+                @"reasonText": @"筛选跳过：奖品名和主播名都未命中白名单关键词"};
+    }
     double minValue = DY778Number(@"luckyFilter.minValue");
     if (minValue > 0) {
         double value = DY778FilterPrizeValue(name);
