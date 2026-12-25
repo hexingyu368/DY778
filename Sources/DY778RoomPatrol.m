@@ -63,6 +63,14 @@ typedef NS_ENUM(NSInteger, DY778PatrolState) {
 @property(nonatomic) NSInteger cycleCount;
 @property(nonatomic) NSInteger sameAnchorTicks;
 @property(nonatomic) NSTimeInterval lastCycleAt;
+// 開獎彈窗傳送（1.1-42）：掃房期間抖音彈福袋倒計時開獎彈窗，
+// 自動撳確認傳送過去，暫停掃房，等開獎結束自動恢復巡邏。
+@property(nonatomic) BOOL drawWait;
+@property(nonatomic) NSTimeInterval drawWaitSince;
+@property(nonatomic) NSInteger drawPopupTapCount;
+@property(nonatomic) NSTimeInterval lastDrawPopupTapAt;
+@property(nonatomic) BOOL drawSawActive;
+@property(nonatomic) NSTimeInterval drawWaitLoggedAt;
 + (instancetype)shared;
 @end
 
@@ -1372,6 +1380,75 @@ static NSArray<UIView *> *DY778PatrolFind(UIWindow *window, BOOL (^match)(NSStri
     DY778FindTappable(window, window, match, out, &budget);
     return out;
 }
+
+// ---- 開獎彈窗偵測（1.1-42）----
+// 掃房快速參與後離開，抖音喺福袋就開獎時彈窗叫返去嗰間房。
+// 防誤觸：畫面要同時有福袋+開獎/倒計時文案，掣文案要係前往類；
+// 「確認/開獎」呢類泛用文案要配即將/馬上/倒計時先撳；付費/參與掣唔撳。
+static void DY778CollectVisibleTexts(UIView *view, UIWindow *window,
+                                     NSMutableArray<NSString *> *out,
+                                     NSInteger *budget) {
+    if (*budget <= 0 || out.count >= 200) return;
+    (*budget)--;
+    if (view.hidden || view.alpha <= 0.05) return;
+    for (NSString *text in DY778PatrolTextsOf(view))
+        if (text.length) [out addObject:text];
+    for (UIView *sub in view.subviews)
+        DY778CollectVisibleTexts(sub, window, out, budget);
+}
+static BOOL DY778DrawPopupButtonText(NSString *text, BOOL strongContext) {
+    NSString *normalized = DY778JoinNormalizedText(text);
+    if (!normalized.length || DY778PatrolTextIsPaid(normalized)) return NO;
+    for (NSString *bad in @[@"参与", @"參加", @"购买", @"下单", @"支付",
+                            @"充值", @"钻石", @"取消", @"关闭", @"關閉",
+                            @"稍后", @"稍後", @"忽略", @"知道了"])
+        if ([normalized containsString:bad]) return NO;
+    for (NSString *good in @[@"立即前往", @"前往直播间", @"前往直播間",
+                             @"去直播间", @"去直播間", @"返回直播间",
+                             @"返回直播間", @"回到直播间", @"回到直播間",
+                             @"去看看", @"立即查看", @"马上前往", @"馬上前往"])
+        if ([normalized containsString:good]) return YES;
+    if (!strongContext) return NO;
+    for (NSString *good in @[@"确认", @"確認", @"开奖", @"開獎",
+                             @"前往", @"去抽奖", @"去抽獎"])
+        if ([normalized containsString:good]) return YES;
+    return NO;
+}
+// 搵開獎彈窗確認掣；contextOut 回彈窗文案摘錄（log 用）。冇就回 nil。
+static UIView *DY778FindDrawPopupButton(UIWindow *window, UIView *exclude,
+                                        NSString **contextOut) {
+    if (contextOut) *contextOut = nil;
+    NSMutableArray<NSString *> *texts = [NSMutableArray array];
+    NSInteger budget = 6000;
+    DY778CollectVisibleTexts(window, window, texts, &budget);
+    BOOL hasFudai = NO, hasDraw = NO, strongContext = NO;
+    NSString *context = nil;
+    for (NSString *text in texts) {
+        if ([text containsString:@"福袋"]) hasFudai = YES;
+        if ([text containsString:@"开奖"] || [text containsString:@"開獎"] ||
+            [text containsString:@"倒计时"] || [text containsString:@"倒計時"])
+            hasDraw = YES;
+        if ([text containsString:@"即将"] || [text containsString:@"即將"] ||
+            [text containsString:@"马上"] || [text containsString:@"馬上"] ||
+            [text containsString:@"倒计时"] || [text containsString:@"倒計時"])
+            strongContext = YES;
+        if (!context && [text containsString:@"福袋"] &&
+            ([text containsString:@"开奖"] || [text containsString:@"開獎"] ||
+             [text containsString:@"倒计时"] || [text containsString:@"倒計時"]))
+            context = text;
+    }
+    if (!hasFudai || !hasDraw) return nil;
+    NSArray<UIView *> *candidates = DY778PatrolFind(window,
+        ^BOOL(NSString *text) {
+            return DY778DrawPopupButtonText(text, strongContext);
+        });
+    for (UIView *candidate in candidates) {
+        if (candidate == exclude) continue;
+        if (contextOut) *contextOut = context;
+        return candidate;
+    }
+    return nil;
+}
 // 放大鏡/搜索入口：label 含搜索/search，優先頂部最右；冇 label 就用右上按鈕兜底。
 static UIView *DY778FindSearchEntry(UIWindow *window, UIView *exclude) {
     NSArray<UIView *> *candidates = DY778PatrolFind(window, ^BOOL(NSString *text) {
@@ -1950,6 +2027,9 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
     self.cycleCount = 0;
     self.sameAnchorTicks = 0;
     self.lastCycleAt = 0;
+    self.drawWait = NO;
+    self.drawPopupTapCount = 0;
+    self.drawSawActive = NO;
     self.roomsVisited = 0;
     self.scrollRounds = 0;
     self.searchAttempts = 0;
@@ -2249,6 +2329,9 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
     if (self.state == DY778PatrolIdle) return;
     self.state = DY778PatrolIdle;
     self.inRoomMode = NO;
+    self.drawWait = NO;
+    self.drawPopupTapCount = 0;
+    self.drawSawActive = NO;
     [self.timer invalidate]; self.timer = nil;
     [self setStatus:[NSString stringWithFormat:@"已停止（%@），共进 %ld 间", reason, (long)self.roomsVisited]];
     DY778PatrolLog(self.statusText);
@@ -2411,6 +2494,101 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
         (long)attempt, tapped ? @"已派发" : @"派发失败", methodName]);
     return tapped;
 }
+// 開獎彈窗處理（1.1-42）：回 YES 表示本 tick 已處理/暫停中，
+// 唔行正常巡邏狀態機。偵測到彈窗即撳確認傳送並暫停掃房；
+// 等福袋/超級福袋結束狀態先自動恢復巡邏（當前房重新偵測）。
+- (BOOL)handleDrawPopup:(NSTimeInterval)now {
+    UIWindow *window = DY778ActiveWindow();
+    if (!window) return self.drawWait;
+    NSString *context = nil;
+    UIView *popup = DY778FindDrawPopupButton(window, self.button, &context);
+    if (!self.drawWait) {
+        if (!popup) return NO;
+        self.drawWait = YES;
+        self.drawWaitSince = now;
+        self.drawSawActive = NO;
+        self.drawWaitLoggedAt = now;
+        self.drawPopupTapCount = 1;
+        self.lastDrawPopupTapAt = now;
+        BOOL tapped = DY778ClickChain(popup, window, @"開獎彈窗確認", 6);
+        DY778PatrolLog([NSString stringWithFormat:
+            @"偵測到福袋開獎彈窗（%@），%@確認傳送，暫停掃房等開獎",
+            context ?: @"文案未知", tapped ? @"已撳" : @"撳唔郁，會重試"]);
+        [self setStatus:@"開獎彈窗傳送中，暫停掃房"];
+        DY778Toast(@"福袋就開獎，傳送過去等開獎");
+        return YES;
+    }
+    // 暫停中：彈窗仲喺度就隔 3 秒重撳，最多 3 次。
+    if (popup && self.drawPopupTapCount < 3 &&
+        now - self.lastDrawPopupTapAt >= 3) {
+        self.drawPopupTapCount++;
+        self.lastDrawPopupTapAt = now;
+        BOOL tapped = DY778ClickChain(popup, window, @"開獎彈窗確認", 6);
+        DY778PatrolLog([NSString stringWithFormat:
+            @"開獎彈窗仲喺度，第 %ld/3 次撳確認（%@）",
+            (long)self.drawPopupTapCount, tapped ? @"已派發" : @"派發失敗"]);
+    }
+    NSString *lucky = DY778LuckyStatusSummary() ?: @"";
+    NSString *superLucky = DY778SuperLuckyStatusSummary() ?: @"";
+    BOOL active = [lucky containsString:@"等待开奖"] ||
+        [lucky containsString:@"已参与"] ||
+        [superLucky containsString:@"超级福袋已参与"] ||
+        [superLucky containsString:@"发现超级福袋"];
+    if (active) self.drawSawActive = YES;
+    BOOL ended = [lucky containsString:@"本场已结束"] ||
+        [lucky containsString:@"本场已处理"] ||
+        [superLucky containsString:@"超级福袋已结束"];
+    NSTimeInterval waited = now - self.drawWaitSince;
+    // 恢復條件：見到結束狀態；或見過進行中之後狀態消失（開獎完成
+    // 助手重置）；或等太耐兜底（未見進行中 90 秒、進行中 20 分鐘）。
+    BOOL statusCleared = self.drawSawActive && !active && !popup &&
+        waited >= 10;
+    BOOL timedOut = self.drawSawActive ? waited >= 1200 : waited >= 90;
+    if (!(ended && waited >= 3) && !statusCleared && !timedOut) {
+        if (now - self.drawWaitLoggedAt >= 15) {
+            self.drawWaitLoggedAt = now;
+            DY778PatrolLog([NSString stringWithFormat:
+                @"暫停掃房等開獎：已等 %.0f 秒（普通：%@；超級：%@）",
+                waited, lucky.length ? lucky : @"未知",
+                superLucky.length ? superLucky : @"未知"]);
+        }
+        return YES;
+    }
+    DY778PatrolLog([NSString stringWithFormat:
+        @"開獎%@，自動恢復掃房（等咗 %.0f 秒，普通：%@；超級：%@）",
+        ended ? @"已結束" : timedOut ? @"等太耐兜底恢復" : @"已完成",
+        waited, lucky.length ? lucky : @"未知",
+        superLucky.length ? superLucky : @"未知"]);
+    self.drawWait = NO;
+    self.drawPopupTapCount = 0;
+    self.drawSawActive = NO;
+    self.luckySeen = NO;
+    self.superSeen = NO;
+    self.joinTapCount = 0;
+    self.lastJoinTapAt = 0;
+    self.roomNoLuckyLogged = NO;
+    self.roomExitMissTicks = 0;
+    self.roomFilterLogKey = nil;
+    self.roomStayReason = nil;
+    self.roomStayLoggedAt = 0;
+    self.anchorBeforeSwipe = nil;
+    self.sameAnchorTicks = 0;
+    self.currentRoomAnchor = nil;
+    if (DY778FindExitLiveButton(window, self.button)) {
+        // 傳送到直播間：以入房巡邏繼續（當前房重新偵測，之後上拉）。
+        self.inRoomMode = YES;
+        self.state = DY778PatrolInRoom;
+        self.roomSince = now;
+        self.stateSince = now;
+        [self setStatus:@"入房巡邏中"];
+    } else {
+        self.state = DY778PatrolPick;
+        self.stateSince = now;
+        [self setStatus:@"巡房中"];
+    }
+    DY778Toast(@"開獎完成，自動恢復掃房");
+    return YES;
+}
 - (void)tick {
     @try { [self tickInner]; }
     @catch (NSException *exception) {
@@ -2420,6 +2598,8 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
 - (void)tickInner {
     NSTimeInterval now = CACurrentMediaTime();
     if (self.button.superview) [self.button.superview bringSubviewToFront:self.button];
+    // 開獎彈窗優先：彈窗出現即傳送暫停，開獎結束自動恢復（1.1-42）。
+    if (self.state != DY778PatrolIdle && [self handleDrawPopup:now]) return;
     switch (self.state) {
         case DY778PatrolIdle: return;
         case DY778PatrolSearchOpen:
