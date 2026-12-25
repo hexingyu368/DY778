@@ -469,27 +469,74 @@ static BOOL DY778LynxTouchDispatch(UIView *card, UIWindow *window) {
     NSSet<UITouch *> *touchSet = [NSSet setWithObject:touch];
     BOOL dispatched = NO;
     if (handler) {
-        DY778PatrolLog(@"Lynx触摸派发：派发 handler touchesBegan");
+        // 1.1-32：方法 dump 證實 LynxTouchHandler 有
+        // touchesBeganInner/touchesEndedInner 同 sendClickEvent:。
+        // 原 touchesBegan/Ended 派發成功但入唔到房，改優先叫 Inner
+        // 版（繞過手勢識別器外層檢查），之後再 sendClickEvent:
+        // 直接觸發 Lynx click。全部 respondsToSelector + @try + log。
+        SEL beganInner = NSSelectorFromString(@"touchesBeganInner:withEvent:");
+        SEL endedInner = NSSelectorFromString(@"touchesEndedInner:withEvent:");
+        SEL sendClick = NSSelectorFromString(@"sendClickEvent:");
+        BOOL hasBeganInner = [handler respondsToSelector:beganInner];
+        BOOL hasEndedInner = [handler respondsToSelector:endedInner];
+        BOOL hasSendClick = [handler respondsToSelector:sendClick];
+        DY778PatrolLog([NSString stringWithFormat:
+            @"Lynx触摸派发：handler 方法 beganInner=%d endedInner=%d sendClick=%d",
+            hasBeganInner, hasEndedInner, hasSendClick]);
+        DY778PatrolLog([NSString stringWithFormat:
+            @"Lynx触摸派发：派发 handler %@",
+            hasBeganInner ? @"touchesBeganInner" : @"touchesBegan"]);
         @try {
-            [(id)handler touchesBegan:touchSet withEvent:event];
+            if (hasBeganInner)
+                ((void (*)(id, SEL, NSSet *, id))objc_msgSend)(
+                    handler, beganInner, touchSet, event);
+            else
+                [(id)handler touchesBegan:touchSet withEvent:event];
             dispatched = YES;
-            DY778PatrolLog(@"Lynx触摸派发：handler touchesBegan 成功");
+            DY778PatrolLog([NSString stringWithFormat:
+                @"Lynx触摸派发：handler %@ 成功",
+                hasBeganInner ? @"touchesBeganInner" : @"touchesBegan"]);
         } @catch (NSException *exception) {
             DY778PatrolLog([NSString stringWithFormat:
-                @"Lynx触摸派发：handler touchesBegan exception=%@",
+                @"Lynx触摸派发：handler %@ exception=%@",
+                hasBeganInner ? @"touchesBeganInner" : @"touchesBegan",
                 exception.name]);
         }
         @try { [touch setValue:@(UITouchPhaseEnded) forKey:@"phase"]; }
         @catch (__unused NSException *exception) {}
-        DY778PatrolLog(@"Lynx触摸派发：派发 handler touchesEnded");
+        DY778PatrolLog([NSString stringWithFormat:
+            @"Lynx触摸派发：派发 handler %@",
+            hasEndedInner ? @"touchesEndedInner" : @"touchesEnded"]);
         @try {
-            [(id)handler touchesEnded:touchSet withEvent:event];
+            if (hasEndedInner)
+                ((void (*)(id, SEL, NSSet *, id))objc_msgSend)(
+                    handler, endedInner, touchSet, event);
+            else
+                [(id)handler touchesEnded:touchSet withEvent:event];
             dispatched = YES;
-            DY778PatrolLog(@"Lynx触摸派发：handler touchesEnded 成功");
+            DY778PatrolLog([NSString stringWithFormat:
+                @"Lynx触摸派发：handler %@ 成功",
+                hasEndedInner ? @"touchesEndedInner" : @"touchesEnded"]);
         } @catch (NSException *exception) {
             DY778PatrolLog([NSString stringWithFormat:
-                @"Lynx触摸派发：handler touchesEnded exception=%@",
+                @"Lynx触摸派发：handler %@ exception=%@",
+                hasEndedInner ? @"touchesEndedInner" : @"touchesEnded",
                 exception.name]);
+        }
+        if (hasSendClick) {
+            DY778PatrolLog(@"Lynx触摸派发：派发 handler sendClickEvent:");
+            @try {
+                ((void (*)(id, SEL, id))objc_msgSend)(
+                    handler, sendClick, touch);
+                dispatched = YES;
+                DY778PatrolLog(@"Lynx触摸派发：handler sendClickEvent: 成功");
+            } @catch (NSException *exception) {
+                DY778PatrolLog([NSString stringWithFormat:
+                    @"Lynx触摸派发：handler sendClickEvent: exception=%@",
+                    exception.name]);
+            }
+        } else {
+            DY778PatrolLog(@"Lynx触摸派发：handler 无 sendClickEvent:，跳过");
         }
     } else {
         DY778PatrolLog(@"Lynx触摸派发：未找到 LynxTouchHandler，只派发 LynxView");
