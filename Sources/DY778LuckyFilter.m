@@ -84,8 +84,8 @@ NSDictionary *DY778LuckyFilterEvaluate(NSString *title, NSString *anchor,
             return @{@"pass": @NO, @"waitSeconds": @0,
                 @"reasonText": [NSString stringWithFormat:@"筛选跳过：剩余 %.0f 秒，少于下限 %.0f 秒", remaining, minRemaining]};
         if (maxRemaining > 0 && remaining > maxRemaining)
-            return @{@"pass": @NO, @"waitSeconds": @(remaining - maxRemaining),
-                @"reasonText": [NSString stringWithFormat:@"筛选等待：剩余 %.0f 秒，超过上限 %.0f 秒", remaining, maxRemaining]};
+            return @{@"pass": @NO, @"waitSeconds": @0,
+                @"reasonText": [NSString stringWithFormat:@"筛选跳过：剩余时间超过上限（剩余 %.0f 秒，上限 %.0f 秒），跳过", remaining, maxRemaining]};
         if (DY778Bool(@"luckyFilter.timing")) {
             NSTimeInterval threshold = DY778FilterTimingThreshold(remaining, total);
             if (remaining > threshold)

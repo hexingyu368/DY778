@@ -37,9 +37,9 @@ typedef NS_ENUM(NSInteger, DY778PatrolState) {
 @property(nonatomic) NSInteger searchAttempts;
 @property(nonatomic) BOOL liveTabTapped;
 @property(nonatomic) NSTimeInterval lastSearchTapAt;
-@property(nonatomic) NSInteger searchCoordAttempts;
-@property(nonatomic, weak) UIView *currentCell;
-@property(nonatomic) BOOL coordTapTried;
+@property(nonatomic, weak) UIView *currentCardView;
+@property(nonatomic) BOOL currentIsLynxCard;
+@property(nonatomic) BOOL cardGestureRetryTried;
 + (instancetype)shared;
 @end
 
@@ -230,75 +230,73 @@ static BOOL DY778TapJoinTarget(UIView *target) {
     return NO;
 }
 
-
-// ---- 座標合成觸摸兜底 ----
-// 放大鏡/直播卡片搵唔到可點擊元素或 delegate 點擊無反應時，
-// 合成 UITouch 派發到 window，模仿真手指撳嗰個座標。
-// 只喺巡房運行時由狀態機調用，主線程、座標喺屏內先派發。
-static BOOL DY778SyntheticTap(UIWindow *window, CGPoint point, NSString *what) {
-    if (!window || ![NSThread isMainThread]) return NO;
-    if (!CGRectContainsPoint(window.bounds, point)) {
-        DY778PatrolLog([NSString stringWithFormat:
-            @"座標點擊跳過（%@ 座標 %.0f,%.0f 出屏）", what, point.x, point.y]);
-        return NO;
-    }
+// ---- 手勢觸發 helper ----
+// 真機偵查證實合成觸摸私有接口缺失（setWindow/setPhase/addTouch=0），
+// 座標點擊無效。改為直接觸發元素身上嘅 UITapGestureRecognizer：
+// KVC 攞 targets，逐個 target/action 用 objc_msgSend 調用（傳 gesture 本身）。
+static BOOL DY778FireTapGestures(UIView *view, NSString *what) {
+    if (!view || ![NSThread isMainThread]) return NO;
+    BOOL fired = NO;
+    NSInteger actions = 0;
     @try {
-        UIView *hit = [window hitTest:point withEvent:nil];
-        if (!hit) return NO;
-        UITouch *touch = [[UITouch alloc] init];
-        SEL setWindow = NSSelectorFromString(@"_setWindow:");
-        SEL setView = NSSelectorFromString(@"_setView:");
-        SEL setPhase = NSSelectorFromString(@"_setPhase:");
-        SEL setTapCount = NSSelectorFromString(@"_setTapCount:");
-        SEL setTimestamp = NSSelectorFromString(@"_setTimestamp:");
-        SEL setLocation = NSSelectorFromString(@"_setLocationInWindow:resetPrevious:");
-        SEL touchesEvent = NSSelectorFromString(@"_touchesEvent");
-        if (![touch respondsToSelector:setWindow] ||
-            ![touch respondsToSelector:setPhase] ||
-            ![touch respondsToSelector:setLocation] ||
-            ![UIApplication.sharedApplication respondsToSelector:touchesEvent]) {
-            DY778PatrolLog([NSString stringWithFormat:
-                @"座標點擊失敗（%@ 私有觸摸接口不可用）", what]);
-            return NO;
+        for (UIGestureRecognizer *gesture in view.gestureRecognizers ?: @[]) {
+            if (![gesture isKindOfClass:UITapGestureRecognizer.class] ||
+                !gesture.enabled)
+                continue;
+            id targets = nil;
+            @try { targets = [gesture valueForKey:@"targets"]; }
+            @catch (__unused NSException *exception) { targets = nil; }
+            if (![targets isKindOfClass:NSArray.class]) continue;
+            for (id pair in (NSArray *)targets) {
+                @try {
+                    id rawAction = [pair valueForKey:@"action"];
+                    SEL action = NULL;
+                    if ([rawAction isKindOfClass:NSString.class])
+                        action = NSSelectorFromString((NSString *)rawAction);
+                    else if ([rawAction isKindOfClass:NSValue.class])
+                        action = (SEL)[(NSValue *)rawAction pointerValue];
+                    id object = [pair valueForKey:@"target"];
+                    if (!action || !object ||
+                        ![object respondsToSelector:action])
+                        continue;
+                    // 部分 handler 會檢查 gesture.state，觸發前設 Ended，
+                    // 之後還原 Possible，避免影響之後真手勢。
+                    @try {
+                        [gesture setValue:@(UIGestureRecognizerStateEnded)
+                                   forKey:@"state"];
+                    } @catch (__unused NSException *exception) {}
+                    ((void (*)(id, SEL, id))objc_msgSend)(object, action, gesture);
+                    @try {
+                        [gesture setValue:@(UIGestureRecognizerStatePossible)
+                                   forKey:@"state"];
+                    } @catch (__unused NSException *exception) {}
+                    fired = YES;
+                    actions++;
+                } @catch (__unused NSException *exception) {}
+            }
         }
-        ((void (*)(id, SEL, id))objc_msgSend)(touch, setWindow, window);
-        if ([touch respondsToSelector:setView])
-            ((void (*)(id, SEL, id))objc_msgSend)(touch, setView, hit);
-        if ([touch respondsToSelector:setTapCount])
-            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(touch, setTapCount, 1);
-        if ([touch respondsToSelector:setTimestamp])
-            ((void (*)(id, SEL, NSTimeInterval))objc_msgSend)(
-                touch, setTimestamp, CACurrentMediaTime());
-        ((void (*)(id, SEL, CGPoint, BOOL))objc_msgSend)(
-            touch, setLocation, point, YES);
-        UIEvent *event = ((id (*)(id, SEL))objc_msgSend)(
-            UIApplication.sharedApplication, touchesEvent);
-        if (!event) return NO;
-        SEL clearTouches = NSSelectorFromString(@"_clearTouches");
-        SEL addTouch = NSSelectorFromString(@"_addTouch:forDelayedDelivery:");
-        if ([event respondsToSelector:clearTouches])
-            ((void (*)(id, SEL))objc_msgSend)(event, clearTouches);
-        if ([event respondsToSelector:addTouch])
-            ((void (*)(id, SEL, id, BOOL))objc_msgSend)(event, addTouch, touch, NO);
-        // Began → Ended，兩次派發模仿一次完整點按。
-        ((void (*)(id, SEL, UITouchPhase))objc_msgSend)(
-            touch, setPhase, UITouchPhaseBegan);
-        [window sendEvent:event];
-        ((void (*)(id, SEL, UITouchPhase))objc_msgSend)(
-            touch, setPhase, UITouchPhaseEnded);
-        [window sendEvent:event];
-        if ([event respondsToSelector:clearTouches])
-            ((void (*)(id, SEL))objc_msgSend)(event, clearTouches);
+    } @catch (__unused NSException *exception) {}
+    if (fired)
         DY778PatrolLog([NSString stringWithFormat:
-            @"座標點擊 %@（%.0f,%.0f，命中 %@）",
-            what, point.x, point.y, NSStringFromClass(hit.class)]);
-        return YES;
-    } @catch (NSException *exception) {
-        DY778PatrolLog([NSString stringWithFormat:
-            @"座標點擊異常（%@ %@）", what, exception.name]);
-        return NO;
-    }
+            @"手勢觸發 %@（%@，%ld 個動作）", what,
+            NSStringFromClass(view.class), (long)actions]);
+    return fired;
 }
+// 由元素向上搵第一個有 tap 手勢嘅祖先並觸發（最多 maxLevels 層）。
+static BOOL DY778FireTapGesturesUpwards(UIView *view, UIWindow *window,
+                                        NSString *what, NSInteger maxLevels) {
+    UIView *ancestor = view;
+    for (NSInteger level = 0; ancestor && ancestor != window &&
+         level < maxLevels; level++) {
+        if (DY778FireTapGestures(ancestor, what)) return YES;
+        ancestor = ancestor.superview;
+    }
+    DY778PatrolLog([NSString stringWithFormat:
+        @"手勢觸發失敗（%@，%@ 向上 %ld 層冇 tap 手勢）", what,
+        NSStringFromClass(view.class), (long)maxLevels]);
+    return NO;
+}
+
 
 // ---- 界面偵查（診斷）：dump 頂部區/卡片區可點擊元素真身 ----
 // 放大鏡/直播卡撳唔郁時用：用戶喺首頁同直播列表各撳一次浮動
@@ -541,6 +539,152 @@ static UIView *DY778FindLiveTab(UIWindow *window, UIView *exclude) {
     return nil;
 }
 
+// ---- 真機偵查後嘅精準元素查找（1.1-21）----
+// 遍歷收集符合條件嘅可見元素（唔做祖先摺疊，保留元素真身）。
+static void DY778CollectMatching(UIView *view, UIWindow *window,
+                                 BOOL (^match)(UIView *view, CGRect frame),
+                                 NSMutableArray<UIView *> *out,
+                                 NSInteger *budget, UIView *exclude) {
+    if (*budget <= 0 || out.count >= 40) return;
+    (*budget)--;
+    @try {
+        if (view == exclude || view.hidden || view.alpha <= 0.05) return;
+        if ([NSStringFromClass(view.class) hasPrefix:@"DY778"]) return;
+        if (view != window && DY778ViewVisibleOnScreen(view, window)) {
+            CGRect frame = [view convertRect:view.bounds toView:window];
+            if (match(view, frame) && ![out containsObject:view])
+                [out addObject:view];
+        }
+    } @catch (__unused NSException *exception) {}
+    for (UIView *sub in view.subviews ?: @[])
+        DY778CollectMatching(sub, window, match, out, budget, exclude);
+}
+static BOOL DY778ViewHasTapGesture(UIView *view) {
+    for (UIGestureRecognizer *gesture in view.gestureRecognizers ?: @[])
+        if ([gesture isKindOfClass:UITapGestureRecognizer.class] && gesture.enabled)
+            return YES;
+    return NO;
+}
+// 放大鏡：label=搜索、frame x>300 y<120；優先 AWEHPDiscoverFeedEntranceView
+// 或有 tap 手勢嗰個（真機：396,68,32,32 gestures=1）。
+static UIView *DY778FindSearchMagnifier(UIWindow *window, UIView *exclude) {
+    NSMutableArray<UIView *> *out = [NSMutableArray array];
+    NSInteger budget = 8000;
+    DY778CollectMatching(window, window, ^BOOL(UIView *view, CGRect frame) {
+        return frame.origin.x > 300 && frame.origin.y < 120 &&
+            [DY778JoinNormalizedText(view.accessibilityLabel) isEqual:@"搜索"];
+    }, out, &budget, exclude);
+    UIView *best = nil; CGFloat bestScore = -1e9;
+    for (UIView *candidate in out) {
+        CGRect frame = [candidate convertRect:candidate.bounds toView:window];
+        CGFloat score = frame.origin.x - frame.origin.y;
+        if ([NSStringFromClass(candidate.class)
+                containsString:@"DiscoverFeedEntrance"]) score += 1000;
+        if (DY778ViewHasTapGesture(candidate)) score += 500;
+        if (score > bestScore) { bestScore = score; best = candidate; }
+    }
+    return best;
+}
+// 直播分頁：AWESlidingTabButton text=直播（真機 frame 68,110,62,40）。
+static UIView *DY778FindLiveTabButton(UIWindow *window, UIView *exclude) {
+    NSMutableArray<UIView *> *out = [NSMutableArray array];
+    NSInteger budget = 8000;
+    DY778CollectMatching(window, window, ^BOOL(UIView *view, CGRect frame) {
+        if (frame.origin.y > window.bounds.size.height * 0.5) return NO;
+        BOOL isTab = [NSStringFromClass(view.class)
+            containsString:@"SlidingTabButton"];
+        for (NSString *text in DY778PatrolTextsOf(view)) {
+            NSString *normalized = DY778JoinNormalizedText(text);
+            if (isTab && ([normalized isEqual:@"直播"] ||
+                          [normalized containsString:@"直播"]))
+                return YES;
+        }
+        return NO;
+    }, out, &budget, exclude);
+    for (UIView *candidate in out) {
+        // 優先 text 啱啱等於「直播」嗰個，避免 label 含直播嘅其他分頁。
+        for (NSString *text in DY778PatrolTextsOf(candidate))
+            if ([DY778JoinNormalizedText(text) isEqual:@"直播"])
+                return candidate;
+    }
+    return out.firstObject;
+}
+// 退出直播：IESLiveLayoutPlaceholderView label=退出直播（398,52,42,36）。
+static UIView *DY778FindExitLiveButton(UIWindow *window, UIView *exclude) {
+    NSMutableArray<UIView *> *out = [NSMutableArray array];
+    NSInteger budget = 8000;
+    DY778CollectMatching(window, window, ^BOOL(UIView *view, CGRect frame) {
+        return frame.origin.x > 300 && frame.origin.y < 120 &&
+            [DY778JoinNormalizedText(view.accessibilityLabel) isEqual:@"退出直播"];
+    }, out, &budget, exclude);
+    for (UIView *candidate in out)
+        if (DY778ViewHasTapGesture(candidate)) return candidate;
+    return out.firstObject;
+}
+// Lynx 直播卡片：UILynxView label 含「头像」優先，其次含「直播中」。
+// 搜索建議 chip 都有「直播中」label，所以有头像卡時唔用直播中卡。
+// 按 frame y、x 排序，由第一間開始；identity 用 label 去重。
+static NSArray<UIView *> *DY778FindLynxLiveCards(UIWindow *window,
+                                                  UIView *exclude) {
+    NSMutableArray<UIView *> *avatars = [NSMutableArray array];
+    NSMutableArray<UIView *> *live = [NSMutableArray array];
+    NSInteger budget = 8000;
+    DY778CollectMatching(window, window, ^BOOL(UIView *view, CGRect frame) {
+        if (frame.origin.y < 120 ||
+            frame.origin.y > window.bounds.size.height - 80) return NO;
+        NSString *label = view.accessibilityLabel ?: @"";
+        if (![label containsString:@"头像"] &&
+            ![label containsString:@"直播中"]) return NO;
+        if (DY778PatrolTextIsPaid(label)) return NO;
+        return YES;
+    }, avatars, &budget, exclude);
+    // 上面收集咗兩類入同一陣列，喺度分返開。
+    for (UIView *view in [avatars copy]) {
+        NSString *label = view.accessibilityLabel ?: @"";
+        if (![label containsString:@"头像"]) {
+            [avatars removeObject:view];
+            [live addObject:view];
+        }
+    }
+    NSMutableArray<UIView *> *cards = avatars.count ? avatars : live;
+    [cards sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+        CGRect fa = [a convertRect:a.bounds toView:window];
+        CGRect fb = [b convertRect:b.bounds toView:window];
+        if (fabs(fa.origin.y - fb.origin.y) > 4)
+            return fa.origin.y < fb.origin.y ? NSOrderedAscending
+                                             : NSOrderedDescending;
+        if (fabs(fa.origin.x - fb.origin.x) > 4)
+            return fa.origin.x < fb.origin.x ? NSOrderedAscending
+                                             : NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    return [cards copy];
+}
+// 最大可滾動 scroll view（Lynx 列表可能唔係 collection/table，
+// 上拉加載時用佢兜底）。
+static UIScrollView *DY778LargestScrollView(UIWindow *window) {
+    UIScrollView *best = nil;
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:window];
+    NSInteger budget = 8000;
+    while (stack.count && budget-- > 0) {
+        UIView *view = stack.lastObject; [stack removeLastObject];
+        @try {
+            if (view.hidden || view.alpha <= 0.05) continue;
+            if ([NSStringFromClass(view.class) hasPrefix:@"DY778"]) continue;
+            if ([view isKindOfClass:UIScrollView.class] &&
+                view.bounds.size.width > 200 && view.bounds.size.height > 200 &&
+                DY778ViewVisibleOnScreen(view, window)) {
+                UIScrollView *scroll = (UIScrollView *)view;
+                if (scroll.contentSize.height > scroll.bounds.size.height + 10 &&
+                    (!best || scroll.bounds.size.height > best.bounds.size.height))
+                    best = scroll;
+            }
+        } @catch (__unused NSException *exception) {}
+        [stack addObjectsFromArray:view.subviews ?: @[]];
+    }
+    return best;
+}
+
 @implementation DY778RoomPatrol
 + (instancetype)shared {
     static DY778RoomPatrol *instance;
@@ -734,9 +878,9 @@ static UIView *DY778FindLiveTab(UIWindow *window, UIView *exclude) {
     self.roomsVisited = 0;
     self.scrollRounds = 0;
     self.searchAttempts = 0;
-    self.searchCoordAttempts = 0;
-    self.currentCell = nil;
-    self.coordTapTried = NO;
+    self.currentCardView = nil;
+    self.currentIsLynxCard = NO;
+    self.cardGestureRetryTried = NO;
     self.liveTabTapped = NO;
     NSString *keyword = [self patrolKeyword];
     UIScrollView *list = DY778LargestList(window);
@@ -779,37 +923,34 @@ static UIView *DY778FindLiveTab(UIWindow *window, UIView *exclude) {
                 self.stateSince = now; self.searchAttempts = 0;
                 return;
             }
-            // 撳完等 2 秒畀搜索頁出嚟先再撳，避免重複開關。
-            if ((self.searchAttempts > 0 || self.searchCoordAttempts > 0) &&
+            // 觸發完等 2 秒畀搜索頁出嚟先再試，避免重複開關。
+            if (self.searchAttempts > 0 &&
                 now - self.lastSearchTapAt < 2) return;
-            // 第一次先試 label/右上按鈕元素點擊。
-            if (self.searchAttempts == 0) {
+            if (self.searchAttempts < 3) {
+                self.searchAttempts++;
+                self.lastSearchTapAt = now;
+                // 精準放大鏡：label=搜索 x>300 y<120，手勢觸發。
+                UIView *magnifier = DY778FindSearchMagnifier(window, self.button);
+                if (magnifier &&
+                    DY778FireTapGesturesUpwards(magnifier, window,
+                        [NSString stringWithFormat:@"放大镜（第 %ld 次）",
+                            (long)self.searchAttempts], 4))
+                    return;
+                // 兜底：舊 label/右上按鈕查找 + 點擊。
                 UIView *entry = DY778FindSearchEntry(window, self.button);
-                if (entry && DY778TapJoinTarget(entry)) {
-                    self.searchAttempts++;
-                    self.lastSearchTapAt = now;
+                if (entry && entry != magnifier && DY778TapJoinTarget(entry)) {
                     DY778PatrolLog([NSString stringWithFormat:
                         @"已点搜索入口（%@，第 %ld 次）",
-                        NSStringFromClass(entry.class), (long)self.searchAttempts]);
+                        NSStringFromClass(entry.class),
+                        (long)self.searchAttempts]);
                     return;
                 }
-                self.searchAttempts++; // 元素路徑失敗，轉座標兜底
+                DY778PatrolLog([NSString stringWithFormat:
+                    @"放大镜手势触发失败（第 %ld 次，magnifier=%@）",
+                    (long)self.searchAttempts,
+                    magnifier ? NSStringFromClass(magnifier.class) : @"未找到"]);
+                return;
             }
-            // 座標兜底：首頁放大鏡喺頂欄最右（推薦右邊）。
-            // 第一次 (寬-28, 安全區+50)，冇搜索框出現就微調 (寬-36, 安全區+42) 再試。
-            if (self.searchCoordAttempts < 2) {
-                CGFloat safeTop = window.safeAreaInsets.top;
-                CGPoint point = self.searchCoordAttempts == 0
-                    ? CGPointMake(window.bounds.size.width - 28, safeTop + 50)
-                    : CGPointMake(window.bounds.size.width - 36, safeTop + 42);
-                self.searchCoordAttempts++;
-                self.lastSearchTapAt = now;
-                if (DY778SyntheticTap(window, point,
-                        [NSString stringWithFormat:@"放大镜（第 %ld 次）",
-                            (long)self.searchCoordAttempts]))
-                    return;
-            }
-            // 元素+兩次座標都試過，等多陣搜索框；9 秒未出現先停。
             if (now - self.stateSince >= 9)
                 [self failSearchStep:@"打开放大镜/搜索入口"];
             return;
@@ -843,20 +984,17 @@ static UIView *DY778FindLiveTab(UIWindow *window, UIView *exclude) {
                 DY778PatrolLog([NSString stringWithFormat:@"已填入巡房搜索词：%@", keyword]);
                 return;
             }
-            // 已填詞：搵「搜索」掣補撳一次（return 可能未觸發），
-            // 見到直播分頁或列表就轉下一步。
-            if (DY778FindLiveTab(window, self.button) || DY778LargestList(window)) {
-                self.state = DY778PatrolSearchLiveTab;
-                self.stateSince = now; self.searchAttempts = 0;
-                return;
-            }
-            if (self.searchAttempts == 1 && now - self.stateSince >= 2) {
+            // 已填詞：補撳「搜索」掣一次確保提交（return 可能未觸發；
+            // 分頁/列表喺提交前都可能已存在，唔可以見到就當提交咗）。
+            if (self.searchAttempts == 1) {
                 self.searchAttempts++;
                 NSArray<UIView *> *buttons = DY778PatrolFind(window, ^BOOL(NSString *text) {
                     return [DY778JoinNormalizedText(text) isEqual:@"搜索"];
                 });
                 for (UIView *button in buttons) {
                     if (button == self.button || button == field) continue;
+                    CGRect frame = [button convertRect:button.bounds toView:window];
+                    if (frame.origin.x < 300 || frame.origin.y > 120) continue;
                     if (DY778TapJoinTarget(button)) {
                         DY778PatrolLog(@"已点搜索按钮提交");
                         break;
@@ -864,14 +1002,25 @@ static UIView *DY778FindLiveTab(UIWindow *window, UIView *exclude) {
                 }
                 return;
             }
-            if (timedOut) [self failSearchStep:@"填词后提交搜索"];
+            if (DY778FindLiveTabButton(window, self.button) ||
+                DY778FindLiveTab(window, self.button) ||
+                DY778LargestList(window)) {
+                self.state = DY778PatrolSearchLiveTab;
+                self.stateSince = now; self.searchAttempts = 0;
+                return;
+            }
+            if (now - self.stateSince >= 9)
+                [self failSearchStep:@"填词后提交搜索"];
             return;
         }
         case DY778PatrolSearchLiveTab: {
             if (!self.liveTabTapped) {
-                UIView *tab = DY778FindLiveTab(window, self.button);
+                UIView *tab = DY778FindLiveTabButton(window, self.button) ?:
+                    DY778FindLiveTab(window, self.button);
                 if (tab) {
-                    if (DY778TapJoinTarget(tab)) {
+                    BOOL tapped = DY778FireTapGesturesUpwards(tab, window,
+                        @"直播分页", 4) || DY778TapJoinTarget(tab);
+                    if (tapped) {
                         self.liveTabTapped = YES;
                         self.stateSince = now;
                         DY778PatrolLog(@"已点直播分页");
@@ -911,22 +1060,29 @@ static UIView *DY778FindLiveTab(UIWindow *window, UIView *exclude) {
     return @[];
 }
 
-// 座標撳當前卡片上半部中心（避開底部商品小圖區）。
-// 卡片唔喺屏內/太貼頂欄就唔撳，回 NO 由調用方換下一張。
-- (BOOL)coordTapCurrentCell {
+// 上拉加載更多：優先用列表本身，唔可滾就搵最大 scroll view（Lynx 內層）。
+- (void)scrollForMore:(NSTimeInterval)now {
+    if (self.scrollRounds >= 60) { [self stopWithReason:@"已巡完列表"]; return; }
     UIWindow *window = DY778ActiveWindow();
-    UIView *cell = self.currentCell;
-    if (!window || !cell || !cell.window) return NO;
-    CGRect frame = [cell convertRect:cell.bounds toView:window];
-    CGPoint point = CGPointMake(CGRectGetMidX(frame),
-        frame.origin.y + frame.size.height * 0.35);
-    if (point.y < 150 || point.y > window.bounds.size.height - 80) {
-        DY778PatrolLog([NSString stringWithFormat:
-            @"座標點擊跳過（卡片中心 y=%.0f 唔喺可撳區）", point.y]);
-        return NO;
+    UIScrollView *scroll = self.listView;
+    if (!scroll || scroll.contentSize.height <= scroll.bounds.size.height + 10)
+        scroll = window ? DY778LargestScrollView(window) : scroll;
+    if (!scroll) { [self stopWithReason:@"找不到可滚动列表"]; return; }
+    CGFloat maxOffset = MAX(0, scroll.contentSize.height - scroll.bounds.size.height);
+    CGFloat target = MIN(maxOffset,
+        scroll.contentOffset.y + scroll.bounds.size.height * 0.8);
+    if (target <= scroll.contentOffset.y + 1) {
+        [self stopWithReason:@"已巡完列表"];
+        return;
     }
-    self.coordTapTried = YES;
-    return DY778SyntheticTap(window, point, @"直播卡片");
+    self.scrollRounds++;
+    [scroll setContentOffset:CGPointMake(scroll.contentOffset.x, target)
+                    animated:YES];
+    self.state = DY778PatrolScrolling;
+    self.stateSince = now;
+    DY778PatrolLog([NSString stringWithFormat:
+        @"上拉加载更多（%@，第 %ld 轮）",
+        NSStringFromClass(scroll.class), (long)self.scrollRounds]);
 }
 
 // 扫描并按限额点击一键参与按钮。present 回报面板按钮是否在屏
@@ -997,56 +1153,101 @@ static UIView *DY778FindLiveTab(UIWindow *window, UIView *exclude) {
             [self searchTick:now];
             return;
         case DY778PatrolPick: {
-            if (!self.listView.window) { [self stopWithReason:@"列表页已离开"]; return; }
-            for (UIView *cell in self.visibleCells) {
-                NSString *identity = DY778CellIdentity(cell);
-                if ([self.visited containsObject:identity]) continue;
+            UIWindow *window = DY778ActiveWindow();
+            if (!window) { [self stopWithReason:@"找不到当前窗口"]; return; }
+            if (!self.listView.window) {
+                // 列表 view 可能已重建，重新搵；搵唔到先停。
+                self.listView = DY778LargestList(window);
+                if (!self.listView) {
+                    [self stopWithReason:@"列表页已离开"];
+                    return;
+                }
+            }
+            // 優先 Lynx 直播卡片（真機：列表係 LynxView，冇標準 cell
+            // delegate）：label 含头像/直播中嘅 UILynxView，向上搵
+            // tap 手勢祖先觸發入房，label 去重。
+            NSArray<UIView *> *cards =
+                DY778FindLynxLiveCards(window, self.button);
+            for (UIView *card in cards) {
+                NSString *identity = card.accessibilityLabel ?: @"";
+                if (!identity.length ||
+                    [self.visited containsObject:identity]) continue;
                 [self.visited addObject:identity];
-                self.roomsVisited++;
                 self.luckySeen = NO;
                 self.superSeen = NO;
                 self.joinTapCount = 0;
                 self.lastJoinTapAt = 0;
-                self.currentCell = cell;
-                self.coordTapTried = NO;
-                DY778PatrolLog([NSString stringWithFormat:@"进入第 %ld 间：%@",
-                    (long)self.roomsVisited, [identity substringToIndex:MIN(identity.length, 40)]]);
-                if (!DY778TapCell(self.listView, cell)) {
-                    // delegate/手勢都撳唔到：座標撳卡片上半部中心兜底。
-                    if (![self coordTapCurrentCell]) {
-                        DY778PatrolLog(@"点击卡片失败，跳过");
-                        continue;
-                    }
+                self.currentCardView = card;
+                self.currentIsLynxCard = YES;
+                self.cardGestureRetryTried = NO;
+                DY778PatrolLog([NSString stringWithFormat:
+                    @"进入第 %ld 间（Lynx 卡片）：%@",
+                    (long)(self.roomsVisited + 1),
+                    [identity substringToIndex:MIN(identity.length, 40)]]);
+                if (!DY778FireTapGesturesUpwards(card, window,
+                        @"直播卡片", 10)) {
+                    DY778PatrolLog(@"Lynx 卡片手势触发失败，跳过");
+                    continue;
                 }
+                self.roomsVisited++;
                 self.state = DY778PatrolEntering;
                 self.stateSince = now;
                 return;
             }
-            // 可见卡片都进过：上拉加载更多。
-            if (self.scrollRounds >= 60) { [self stopWithReason:@"已巡完列表"]; return; }
-            self.scrollRounds++;
-            CGFloat maxOffset = MAX(0, self.listView.contentSize.height - self.listView.bounds.size.height);
-            CGFloat target = MIN(maxOffset, self.listView.contentOffset.y + self.listView.bounds.size.height * 0.8);
-            [self.listView setContentOffset:CGPointMake(self.listView.contentOffset.x, target) animated:YES];
-            self.state = DY778PatrolScrolling;
-            self.stateSince = now;
-            DY778PatrolLog(@"上拉加载更多");
+            if (cards.count) {
+                // 可見 Lynx 卡都入過：上拉加載更多。
+                [self scrollForMore:now];
+                return;
+            }
+            // 冇 Lynx 卡：標準 cell 兜底（跳過 Lynx 容器 cell 同全屏 cell）。
+            for (UIView *cell in self.visibleCells) {
+                NSString *cellClass = NSStringFromClass(cell.class);
+                if ([cellClass containsString:@"Lynx"] ||
+                    [cellClass containsString:@"Cachalot"] ||
+                    cell.bounds.size.height > window.bounds.size.height * 0.8)
+                    continue;
+                NSString *identity = DY778CellIdentity(cell);
+                if ([self.visited containsObject:identity]) continue;
+                [self.visited addObject:identity];
+                self.luckySeen = NO;
+                self.superSeen = NO;
+                self.joinTapCount = 0;
+                self.lastJoinTapAt = 0;
+                self.currentCardView = cell;
+                self.currentIsLynxCard = NO;
+                self.cardGestureRetryTried = NO;
+                DY778PatrolLog([NSString stringWithFormat:@"进入第 %ld 间：%@",
+                    (long)(self.roomsVisited + 1),
+                    [identity substringToIndex:MIN(identity.length, 40)]]);
+                if (!DY778TapCell(self.listView, cell)) {
+                    DY778PatrolLog(@"点击卡片失败，跳过");
+                    continue;
+                }
+                self.roomsVisited++;
+                self.state = DY778PatrolEntering;
+                self.stateSince = now;
+                return;
+            }
+            // 可見卡片都進過（或卡片未載入）：上拉加載更多。
+            [self scrollForMore:now];
             return;
         }
         case DY778PatrolScrolling:
             if (now - self.stateSince >= 2.5) { self.state = DY778PatrolPick; self.stateSince = now; }
             return;
         case DY778PatrolEntering: {
-            BOOL joinPresent = NO;
-            NSInteger joinCount = self.joinTapCount;
-            NSTimeInterval joinLast = self.lastJoinTapAt;
-            [self scanJoinButtonWithCount:&joinCount lastTap:&joinLast present:&joinPresent];
-            self.joinTapCount = joinCount;
-            self.lastJoinTapAt = joinLast;
-            if (joinPresent) self.superSeen = YES;
             UIViewController *top = DY778TopController();
             NSString *lucky = DY778LuckyStatusSummary();
             NSString *superLucky = DY778SuperLuckyStatusSummary();
+            BOOL joinPresent = NO;
+            if (![superLucky containsString:@"超级福袋已跳过"]) {
+                NSInteger joinCount = self.joinTapCount;
+                NSTimeInterval joinLast = self.lastJoinTapAt;
+                [self scanJoinButtonWithCount:&joinCount lastTap:&joinLast present:&joinPresent];
+                self.joinTapCount = joinCount;
+                self.lastJoinTapAt = joinLast;
+                if (joinPresent) self.superSeen = YES;
+            }
             BOOL inRoom = joinPresent || (top && top != self.listController) ||
                 (lucky.length && ![lucky isEqual:@"等待进入直播间"] && ![lucky isEqual:@"未开启"]) ||
                 (superLucky.length && ![superLucky isEqual:@"等待超级福袋活动"] && ![superLucky isEqual:@"未开启"]);
@@ -1056,38 +1257,51 @@ static UIView *DY778FindLiveTab(UIWindow *window, UIView *exclude) {
                 self.stateSince = now;
                 return;
             }
-            // delegate 點擊無反應：4 秒未入房就座標撳卡片中心再試，
-            // 唔好停死；座標都入唔到先換下一張。
-            if (!self.coordTapTried && now - self.stateSince >= 4 &&
+            // 點擊無反應：4 秒未入房就再觸發一次卡片手勢（Lynx 卡）或
+            // 再點一次 cell，唔好停死；再入唔到先換下一張。
+            if (!self.cardGestureRetryTried && now - self.stateSince >= 4 &&
                 self.listView.window) {
-                DY778PatrolLog(@"点击卡片无反应，改坐标点击卡片中心");
-                if ([self coordTapCurrentCell]) {
+                self.cardGestureRetryTried = YES;
+                UIWindow *window = DY778ActiveWindow();
+                BOOL retried = NO;
+                if (self.currentIsLynxCard && window &&
+                    self.currentCardView.window) {
+                    DY778PatrolLog(@"点击卡片无反应，再触发一次卡片手势");
+                    retried = DY778FireTapGesturesUpwards(
+                        self.currentCardView, window, @"直播卡片重试", 10);
+                } else if (!self.currentIsLynxCard && self.currentCardView) {
+                    DY778PatrolLog(@"点击卡片无反应，再点一次卡片");
+                    retried = DY778TapCell(self.listView, self.currentCardView);
+                }
+                if (retried) {
                     self.stateSince = now;
                     return;
                 }
-                self.coordTapTried = YES;
             }
             if (now - self.stateSince >= 8) {
                 DY778PatrolLog(@"入房超时，继续下一间");
-                self.currentCell = nil;
+                self.currentCardView = nil;
                 self.state = DY778PatrolPick;
                 self.stateSince = now;
             }
             return;
         }
         case DY778PatrolInRoom: {
-            BOOL joinPresent = NO;
-            NSInteger joinCount = self.joinTapCount;
-            NSTimeInterval joinLast = self.lastJoinTapAt;
-            [self scanJoinButtonWithCount:&joinCount lastTap:&joinLast present:&joinPresent];
-            self.joinTapCount = joinCount;
-            self.lastJoinTapAt = joinLast;
-            if (joinPresent && !self.superSeen) {
-                self.superSeen = YES;
-                DY778PatrolLog(@"本房有一键参与按钮（超级福袋面板），停留等待参与");
-            }
             NSString *lucky = DY778LuckyStatusSummary();
             NSString *superLucky = DY778SuperLuckyStatusSummary();
+            BOOL superSkippedEarly = [superLucky containsString:@"超级福袋已跳过"];
+            BOOL joinPresent = NO;
+            if (!superSkippedEarly) {
+                NSInteger joinCount = self.joinTapCount;
+                NSTimeInterval joinLast = self.lastJoinTapAt;
+                [self scanJoinButtonWithCount:&joinCount lastTap:&joinLast present:&joinPresent];
+                self.joinTapCount = joinCount;
+                self.lastJoinTapAt = joinLast;
+                if (joinPresent && !self.superSeen) {
+                    self.superSeen = YES;
+                    DY778PatrolLog(@"本房有一键参与按钮（超级福袋面板），停留等待参与");
+                }
+            }
             BOOL hasLucky = [lucky containsString:@"发现福袋"] || [lucky containsString:@"准备参与"] ||
                 [lucky containsString:@"等待参与时机"] || [lucky containsString:@"口令"] ||
                 [lucky containsString:@"继续本场"] || [lucky containsString:@"正在核对"];
@@ -1099,7 +1313,14 @@ static UIView *DY778FindLiveTab(UIWindow *window, UIView *exclude) {
                 [superLucky containsString:@"超级福袋已结束"] ||
                 [superLucky containsString:@"超级福袋已跳过"] ||
                 // 已点一键参与且按钮消失：任务达成/面板关闭，视为完成。
-                (self.joinTapCount > 0 && !joinPresent);
+                (self.joinTapCount > 0 && !joinPresent && !superSkippedEarly);
+            BOOL normalSkipped = [lucky containsString:@"筛选跳过"] ||
+                [lucky containsString:@"本场已跳过"];
+            BOOL superSkipped = superSkippedEarly;
+            // 筛选跳过即视为本房已见该福袋，避免首次观察已是跳过时
+            // seenAny 为假、要等足停留秒数先走。
+            if (normalSkipped) self.luckySeen = YES;
+            if (superSkipped) self.superSeen = YES;
             if (hasLucky && !self.luckySeen) {
                 self.luckySeen = YES;
                 DY778PatrolLog([NSString stringWithFormat:@"本房有普通福袋（%@），延长停留", lucky]);
@@ -1119,7 +1340,11 @@ static UIView *DY778FindLiveTab(UIWindow *window, UIView *exclude) {
             // 180 秒上限兜底，避免面板不关时无限停留。
             BOOL joinExhausted = self.joinTapCount >= 3 &&
                 (now - self.lastJoinTapAt) >= 15;
-            BOOL shouldLeave = (((seenAny && allDone) || (!seenAny && elapsed >= stay)) &&
+            // 任一边筛选跳过且已见的福袋都完成：面板开着也立即离开换下一间，
+            // 不等一键参与按钮消失（跳过时也不会再点它）。
+            BOOL skippedLeave = seenAny && allDone && (normalSkipped || superSkipped);
+            BOOL shouldLeave = skippedLeave ||
+                (((seenAny && allDone) || (!seenAny && elapsed >= stay)) &&
                 !joinPresent) || joinExhausted || elapsed >= MAX(stay, 180);
             if (shouldLeave) {
                 DY778PatrolLog([NSString stringWithFormat:@"离开本房（普通：%@；超级：%@）",
@@ -1151,6 +1376,15 @@ static UIView *DY778FindLiveTab(UIWindow *window, UIView *exclude) {
 }
 - (BOOL)tryGoBackOnce {
     UIViewController *top = DY778TopController();
+    if (top && top == self.listController) return YES; // 已返列表，唔好再撳
+    UIWindow *window = DY778ActiveWindow();
+    // 優先手勢觸發「退出直播」（真機 IESLiveLayoutPlaceholderView）。
+    if (window) {
+        UIView *exitButton = DY778FindExitLiveButton(window, self.button);
+        if (exitButton &&
+            DY778FireTapGesturesUpwards(exitButton, window, @"退出直播", 4))
+            return YES;
+    }
     UINavigationController *nav = top.navigationController;
     if (nav && nav.viewControllers.count > 1 && top != self.listController) {
         [nav popViewControllerAnimated:YES];
@@ -1160,7 +1394,6 @@ static UIView *DY778FindLiveTab(UIWindow *window, UIView *exclude) {
         [top dismissViewControllerAnimated:YES completion:nil];
         return YES;
     }
-    UIWindow *window = DY778ActiveWindow();
     UIButton *back = nil;
     if (window && DY778FindBackButton(window, &back, 160)) {
         [back sendActionsForControlEvents:UIControlEventTouchUpInside];

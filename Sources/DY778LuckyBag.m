@@ -2155,8 +2155,10 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     if ([DY778String(@"lucky.mode") isEqual:@"auto"] && self.phase == DY778LuckyAvailable &&
         ![self attempted] && ![self officialPanelVisible] && !DY778LiveAssistantPresentationBlocksAutomation(self.host)) {
         if (![self automaticWindowOpen]) {
-            self.status=@"等待参与时机";
-            self.detail=@"达到设置的时间后，助手将核对资格并参与本场福袋。";
+            if (![self.status isEqual:@"筛选跳过本场"]) {
+                self.status=@"等待参与时机";
+                self.detail=@"达到设置的时间后，助手将核对资格并参与本场福袋。";
+            }
             return;
         }
         [self scheduleJoin];

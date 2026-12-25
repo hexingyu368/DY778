@@ -112,7 +112,7 @@ static NSDictionary *DY778LuckyFilterSection(void) {
         DY778Row(@"卡时间参与", @"等到临近开奖才参与，见上方说明", @"switch", @"luckyFilter.timing", @"timer"),
         DY778Row(@"最低价值", @"钻/抖币/元，0表示不限", @"number", @"luckyFilter.minValue", @"diamond"),
         DY778Row(@"剩余时间下限", @"秒，0表示不限；少于此数跳过", @"number", @"luckyFilter.minRemaining", @"hourglass.bottomhalf.filled"),
-        DY778Row(@"剩余时间上限", @"秒，0表示不限；超过则等待", @"number", @"luckyFilter.maxRemaining", @"hourglass.tophalf.filled"),
+        DY778Row(@"剩余时间上限", @"秒，0表示不限；超过上限直接跳过", @"number", @"luckyFilter.maxRemaining", @"hourglass.tophalf.filled"),
         DY778Row(@"关键词黑名单", @"逗号分隔，命中奖品名或主播名跳过", @"text", @"luckyFilter.blacklist", @"nosign"),
         DY778Row(@"关键词白名单", @"逗号分隔，填了只参加奖品名或主播名命中白名单的福袋，黑名单优先", @"text", @"luckyFilter.whitelist", @"checkmark.circle")]);
 }
