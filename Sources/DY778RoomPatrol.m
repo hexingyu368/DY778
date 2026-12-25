@@ -527,16 +527,21 @@ static BOOL DY778LynxTouchDispatch(UIView *card, UIWindow *window) {
 }
 
 // 第 6 種入房方法「系統觸摸」：真機 1.1-28 合成 UITouch 派發全部
-// 成功但入唔到房（觸摸冇入 event 觸摸集，Lynx 唔認）。改用
-// IOHIDEvent 系統級觸摸（SimulateTouch/PTFakeTouch 已知寫法），
-// 經 UIApplication _enqueueHIDEvent: 入系統觸摸管線。全部 dlsym +
-// respondsToSelector + @try，符號唔存在只記 log 唔閃退。
+// 成功但入唔到房；1.1-29 單獨 enqueue finger 事件 began/ended
+// 已发送但畫面冇反應。1.1-30 改完整 PTFakeTouch/KIF 寫法：
+// IOHIDEventCreateDigitizerEvent 建 hand 父事件（transducer=3），
+// finger 事件 IOHIDEventAppendEvent 入父事件，再 enqueue 父事件。
+// 全部 dlsym + respondsToSelector + @try，符號唔存在只記 log 唔閃退。
 typedef struct __IOHIDEvent *DY778IOHIDEventRef;
 typedef DY778IOHIDEventRef (*DY778CreateFingerFn)(CFAllocatorRef, uint64_t,
     uint32_t, uint32_t, uint32_t, double, double, double, double, double,
     BOOL, BOOL, uint32_t);
+typedef DY778IOHIDEventRef (*DY778CreateHandFn)(CFAllocatorRef, uint64_t,
+    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, double, double,
+    double, double, double, BOOL, BOOL, uint32_t);
 typedef void (*DY778SetIntegerFn)(DY778IOHIDEventRef, uint32_t, NSInteger);
 typedef void (*DY778SetSenderFn)(DY778IOHIDEventRef, uint64_t);
+typedef void (*DY778AppendEventFn)(DY778IOHIDEventRef, DY778IOHIDEventRef);
 static BOOL DY778SystemTouchDispatch(UIView *card, UIWindow *window) {
     if (!card || !window || ![NSThread isMainThread]) {
         DY778PatrolLog(@"系统触摸失败：卡片/窗口为空或不在主线程");
@@ -556,19 +561,24 @@ static BOOL DY778SystemTouchDispatch(UIView *card, UIWindow *window) {
         @"系统触摸坐标：%.0f,%.0f 归一化 %.3f,%.3f", point.x, point.y, nx, ny]);
     void *handle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit",
                           RTLD_LAZY);
+    DY778CreateHandFn createHand = handle ? (DY778CreateHandFn)dlsym(
+        handle, "IOHIDEventCreateDigitizerEvent") : NULL;
     DY778CreateFingerFn createFinger = handle ? (DY778CreateFingerFn)dlsym(
         handle, "IOHIDEventCreateDigitizerFingerEvent") : NULL;
+    DY778AppendEventFn appendEvent = handle ? (DY778AppendEventFn)dlsym(
+        handle, "IOHIDEventAppendEvent") : NULL;
     DY778SetIntegerFn setInteger = handle ? (DY778SetIntegerFn)dlsym(
         handle, "IOHIDEventSetIntegerValue") : NULL;
     DY778SetSenderFn setSender = handle ? (DY778SetSenderFn)dlsym(
         handle, "IOHIDEventSetSenderID") : NULL;
     DY778PatrolLog([NSString stringWithFormat:
-        @"系统触摸 dlsym：IOKit=%d createFinger=%d setInteger=%d setSender=%d",
-        handle != NULL, createFinger != NULL, setInteger != NULL,
-        setSender != NULL]);
+        @"系统触摸 dlsym：IOKit=%d createHand=%d createFinger=%d append=%d setInteger=%d setSender=%d",
+        handle != NULL, createHand != NULL, createFinger != NULL,
+        appendEvent != NULL, setInteger != NULL, setSender != NULL]);
     SEL enqueueSelector = NSSelectorFromString(@"_enqueueHIDEvent:");
     UIApplication *app = [UIApplication sharedApplication];
-    if (!createFinger || ![app respondsToSelector:enqueueSelector]) {
+    if (!createHand || !createFinger || !appendEvent ||
+        ![app respondsToSelector:enqueueSelector]) {
         DY778PatrolLog(@"系统触摸失败：IOHIDEvent 或 _enqueueHIDEvent 不可用");
         return NO;
     }
@@ -577,21 +587,36 @@ static BOOL DY778SystemTouchDispatch(UIView *card, UIWindow *window) {
         BOOL down = phase == 0;
         dispatch_block_t send = ^{
             @try {
-                DY778IOHIDEventRef event = createFinger(
-                    kCFAllocatorDefault, mach_absolute_time(), 0, 2, 3,
-                    nx, ny, 0, 0, 0, down, down, 0);
-                if (!event) {
-                    DY778PatrolLog(@"系统触摸：创建 event 失败");
+                // hand 父事件：transducerType=3（Hand）、index=99、
+                // identity=1、eventMask=3（Range|Touch）、buttonMask=0。
+                DY778IOHIDEventRef handEvent = createHand(
+                    kCFAllocatorDefault, mach_absolute_time(), 3, 99, 1,
+                    3, 0, nx, ny, 0, 0, 0, down, down, 0);
+                if (!handEvent) {
+                    DY778PatrolLog(@"系统触摸：创建 hand 父事件失败");
                     return;
                 }
-                if (setInteger) setInteger(event, 0xB0019, 1);
-                if (setSender) setSender(event, 0x8000000817319372ULL);
+                DY778IOHIDEventRef fingerEvent = createFinger(
+                    kCFAllocatorDefault, mach_absolute_time(), 0, 2, 3,
+                    nx, ny, 0, 0, 0, down, down, 0);
+                if (!fingerEvent) {
+                    DY778PatrolLog(@"系统触摸：创建 finger 事件失败");
+                    CFRelease((CFTypeRef)handEvent);
+                    return;
+                }
+                if (setInteger) setInteger(fingerEvent, 0xB0019, 1);
+                if (setSender) {
+                    setSender(handEvent, 0x8000000817319372ULL);
+                    setSender(fingerEvent, 0x8000000817319372ULL);
+                }
+                appendEvent(handEvent, fingerEvent);
+                CFRelease((CFTypeRef)fingerEvent);
                 ((void (*)(id, SEL, DY778IOHIDEventRef))objc_msgSend)(
-                    app, enqueueSelector, event);
-                CFRelease((CFTypeRef)event);
+                    app, enqueueSelector, handEvent);
+                CFRelease((CFTypeRef)handEvent);
                 ok = YES;
-                DY778PatrolLog(down ? @"系统触摸：began 已发送"
-                                    : @"系统触摸：ended 已发送");
+                DY778PatrolLog(down ? @"系统触摸：began 父事件已发送"
+                                    : @"系统触摸：ended 父事件已发送");
             } @catch (NSException *exception) {
                 DY778PatrolLog([NSString stringWithFormat:
                     @"系统触摸 exception=%@", exception.name]);
@@ -652,6 +677,94 @@ static BOOL DY778UIDumpIsTappable(UIView *view) {
     if (view.gestureRecognizers.count) return YES;
     return NO;
 }
+// Lynx 卡片診斷：accessibilityValue/hint/identifier + KVC 可讀嘅
+// props/data/model 入面同 room/live/id 有關嘅 scalar，睇有冇
+// room_id 之類可以直接跳房嘅資料。全部 @try、截斷，唔閃退唔刷屏。
+static NSString *DY778UIDumpScalar(id value) {
+    @try {
+        if ([value isKindOfClass:NSString.class] ||
+            [value isKindOfClass:NSNumber.class])
+            return DY778UIDumpShort([value description]);
+    } @catch (__unused NSException *exception) {}
+    return nil;
+}
+static void DY778UIDumpScanDict(NSDictionary *dict, NSString *prefix,
+                                NSMutableArray<NSString *> *found,
+                                NSInteger depth) {
+    if (![dict isKindOfClass:NSDictionary.class] || depth > 2 ||
+        found.count >= 12) return;
+    @try {
+        for (id key in dict) {
+            if (found.count >= 12) break;
+            if (![key isKindOfClass:NSString.class]) continue;
+            NSString *name = (NSString *)key;
+            NSString *lower = name.lowercaseString;
+            id value = dict[name];
+            BOOL wanted = [lower containsString:@"room"] ||
+                [lower containsString:@"live"] ||
+                [lower containsString:@"anchor"] ||
+                [lower hasSuffix:@"id"] || [lower containsString:@"_id"] ||
+                [lower containsString:@"url"] ||
+                [lower containsString:@"schema"];
+            NSString *scalar = DY778UIDumpScalar(value);
+            if (wanted && scalar.length)
+                [found addObject:[NSString stringWithFormat:@"%@%@=%@",
+                    prefix, name, scalar]];
+            else if ([value isKindOfClass:NSDictionary.class])
+                DY778UIDumpScanDict((NSDictionary *)value,
+                    [NSString stringWithFormat:@"%@%@.", prefix, name],
+                    found, depth + 1);
+        }
+    } @catch (__unused NSException *exception) {}
+}
+static NSString *DY778UIDumpLynxExtra(UIView *view) {
+    @try {
+        NSString *className = NSStringFromClass(view.class);
+        NSString *label = view.accessibilityLabel ?: @"";
+        BOOL lynx = [className containsString:@"Lynx"] ||
+            [label containsString:@"头像"] ||
+            [label containsString:@"直播中"];
+        NSString *value = DY778UIDumpShort(view.accessibilityValue);
+        NSString *hint = DY778UIDumpShort(view.accessibilityHint);
+        NSString *identifier = DY778UIDumpShort(view.accessibilityIdentifier);
+        if (!lynx && !value.length && !hint.length && !identifier.length)
+            return @"";
+        NSMutableArray<NSString *> *found = [NSMutableArray array];
+        if (lynx) {
+            for (NSString *key in @[@"props", @"properties", @"lynxProps",
+                     @"data", @"model", @"roomId", @"room_id", @"liveId",
+                     @"anchorId", @"userId", @"element", @"node"]) {
+                if (found.count >= 12) break;
+                @try {
+                    id raw = [view valueForKey:key];
+                    if (!raw) continue;
+                    NSString *scalar = DY778UIDumpScalar(raw);
+                    if (scalar.length) {
+                        [found addObject:[NSString stringWithFormat:@"%@=%@",
+                            key, scalar]];
+                    } else if ([raw isKindOfClass:NSDictionary.class]) {
+                        NSString *keys = [[(NSDictionary *)raw allKeys]
+                            componentsJoinedByString:@","];
+                        if (keys.length > 160)
+                            keys = [[keys substringToIndex:160]
+                                stringByAppendingString:@"…"];
+                        [found addObject:[NSString stringWithFormat:
+                            @"%@Keys=%@", key, keys]];
+                        DY778UIDumpScanDict((NSDictionary *)raw,
+                            [key stringByAppendingString:@"."], found, 0);
+                    } else {
+                        [found addObject:[NSString stringWithFormat:@"%@:%@",
+                            key, NSStringFromClass([raw class])]];
+                    }
+                } @catch (__unused NSException *exception) {}
+            }
+        }
+        return [NSString stringWithFormat:
+            @" value=\"%@\" hint=\"%@\" aid=\"%@\" lynxProps=%@",
+            value, hint, identifier,
+            found.count ? [found componentsJoinedByString:@";"] : @"-"];
+    } @catch (__unused NSException *exception) { return @""; }
+}
 static NSString *DY778UIDumpDescribe(UIView *view, UIWindow *window, NSString *tag) {
     @try {
         CGRect frame = [view convertRect:view.bounds toView:window];
@@ -664,14 +777,15 @@ static NSString *DY778UIDumpDescribe(UIView *view, UIWindow *window, NSString *t
         for (UIGestureRecognizer *gesture in view.gestureRecognizers ?: @[])
             [gclasses addObject:NSStringFromClass(gesture.class)];
         return [NSString stringWithFormat:
-            @"[ui-%@] %@ label=\"%@\" text=\"%@\" frame=%.0f,%.0f,%.0f,%.0f gestures=%lu gestureClasses=%@ targets=%ld traits=%llu",
+            @"[ui-%@] %@ label=\"%@\" text=\"%@\" frame=%.0f,%.0f,%.0f,%.0f gestures=%lu gestureClasses=%@ targets=%ld traits=%llu%@",
             tag, NSStringFromClass(view.class),
             DY778UIDumpShort(view.accessibilityLabel), DY778UIDumpShort(text),
             frame.origin.x, frame.origin.y, frame.size.width, frame.size.height,
             (unsigned long)(view.gestureRecognizers.count),
             gclasses.count ? [gclasses componentsJoinedByString:@","] : @"-",
             (long)DY778UIDumpTargetCount(view),
-            (unsigned long long)view.accessibilityTraits];
+            (unsigned long long)view.accessibilityTraits,
+            DY778UIDumpLynxExtra(view)];
     } @catch (__unused NSException *exception) { return nil; }
 }
 // 遞歸收集：regionTop=只收 frame 頂部 y<200；否則收全部（卡片子樹）。
