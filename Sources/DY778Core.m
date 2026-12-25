@@ -17,7 +17,7 @@
 #import "DY778ListClear.h"
 #import <math.h>
 
-NSString *const DY778Version = @"1.1-7";
+NSString *const DY778Version = @"1.1-9";
 #ifndef DY778_BUILD_TIME
 #define DY778_BUILD_TIME "未记录"
 #endif
@@ -94,6 +94,10 @@ NSDictionary *DY778DefaultValues(void) {
         @"superLucky.timing": @"immediate", @"superLucky.remainingSeconds": @30, @"superLucky.entrySeconds": @10,
         @"superLucky.enabled": @NO, @"superLucky.closeMiss": @NO, @"superLucky.showEntry": @NO,
         @"superLucky.notifyResult": @NO, @"superLucky.haptics": @NO, @"superLucky.compact": @NO, @"superLucky.delay": @0.3,
+        @"luckyFilter.enabled": @NO, @"luckyFilter.minValue": @0, @"luckyFilter.minRemaining": @0,
+        @"luckyFilter.maxRemaining": @0, @"luckyFilter.blacklist": @"", @"luckyFilter.timing": @NO,
+        @"luckyFilter.searchEnabled": @NO, @"luckyFilter.searchKeywords": @"",
+        @"luckyFilter.staySeconds": @60, @"luckyFilter.switchInterval": @10,
         @"redEnvelope.haptics": @YES, @"redEnvelope.compact": @YES, @"redEnvelope.notifyResult": @YES,
         @"liveTools.defaultIdentity": @"guest", @"liveTools.cardIdentity": @NO,
         @"liveTools.cardIdentity.backgroundColor": @"", @"liveTools.cardIdentity.selectedColor": @"",

@@ -4,6 +4,7 @@
 #import "DY778LuckyBag.h"
 #import "DY778DrawResultPolicy.h"
 #import "DY778LuckyPolicy.h"
+#import "DY778LuckyFilter.h"
 #import "DY778LuckyClock.h"
 #import "DY778Core.h"
 #import "DY778LiveEntries.h"
@@ -923,6 +924,9 @@ typedef NS_ENUM(NSUInteger, DY778LuckyPhase) {
 @property(nonatomic) NSTimeInterval presentationDeadline;
 @property(nonatomic) BOOL roomInactive;
 @property(nonatomic) NSTimeInterval enteredAt;
+@property(nonatomic) NSTimeInterval filterInitialRemaining;
+@property(nonatomic, copy) NSString *filterLoggedKey;
+@property(nonatomic) NSTimeInterval filterRecheckAt;
 @property(nonatomic) NSUInteger commentRetries;
 @property(nonatomic) BOOL commentReceiptPending;
 @property(nonatomic, weak) id ownedCommentOwner;
@@ -2094,6 +2098,7 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
     if (!identifier.length || (lotteryRoom.length && ![self.roomID isEqual:lotteryRoom])) return;
     if ([self.lotteryID isEqual:identifier]) { [self readConditions:lottery]; [self participationChanged:fragment]; [self emit]; [self considerAutoJoin]; [self showDiscoveryPrompt]; return; }
     [self cancelPending]; [self resetEligibility]; [self resetDetails]; self.lotteryID = identifier;
+    self.filterInitialRemaining=0; self.filterLoggedKey=nil; self.filterRecheckAt=0;
     self.officialContinuation=NO; self.commentReceiptPending=NO; self.joinActionSent=NO;
     self.attemptedKey=nil; self.attemptedSession=0;
     self.phase = DY778LuckyAvailable;
@@ -2113,8 +2118,32 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
 }
 - (BOOL)automaticWindowOpen {
     double now=CACurrentMediaTime();
-    return DY778TaskWait(DY778TimingFor(@"lucky"),self.deadline>now ? self.deadline-now : -1,
-                         self.enteredAt>0 ? now-self.enteredAt : -1)==0;
+    if (DY778TaskWait(DY778TimingFor(@"lucky"),self.deadline>now ? self.deadline-now : -1,
+                         self.enteredAt>0 ? now-self.enteredAt : -1)!=0) return NO;
+    // 福袋筛选与卡时间（默认关闭，关闭时直接放行）。
+    double remaining=self.deadline>now ? self.deadline-now : -1;
+    if (self.filterInitialRemaining<=0 && remaining>0) self.filterInitialRemaining=remaining;
+    NSDictionary *filter=DY778LuckyFilterEvaluate(self.prizeTitle,self.roomTitle,remaining,self.filterInitialRemaining);
+    if ([filter[@"pass"] boolValue]) return YES;
+    NSString *reason=filter[@"reasonText"] ?: @"";
+    NSString *logKey=[NSString stringWithFormat:@"%@|%@",[self key] ?: @"",reason];
+    if (![self.filterLoggedKey isEqual:logKey]) {
+        self.filterLoggedKey=logKey;
+        DY778LuckyFilterLog([NSString stringWithFormat:@"普通福袋 %@（%@）",reason,self.prizeTitle ?: @""]);
+    }
+    self.status=[filter[@"waitSeconds"] doubleValue]>0 ? @"等待参与时机" : @"筛选跳过本场";
+    self.detail=reason;
+    double wait=[filter[@"waitSeconds"] doubleValue];
+    if (wait>0 && now>=self.filterRecheckAt) {
+        self.filterRecheckAt=now+wait+0.5;
+        NSUInteger generation=self.generation; NSString *key=[self key];
+        __weak typeof(self) weakSelf=self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)((wait+0.5)*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+            DY778LuckyCoordinator *c=weakSelf;
+            if (c && c.generation==generation && [key isEqual:[c key]]) [c considerAutoJoin];
+        });
+    }
+    return NO;
 }
 - (void)considerAutoJoin {
     if (DY778LiveIdentityAutomaticActionsPaused()) {

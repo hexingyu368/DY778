@@ -104,6 +104,22 @@ static NSDictionary *DY778TimingSection(NSString *prefix) {
     }
     return DY778Section(points ? @"自动领取时机" : @"自动参与时机",note,rows);
 }
+static NSDictionary *DY778LuckyFilterSection(void) {
+    return DY778Section(@"福袋筛选与卡时间", @"普通福袋与超级福袋共用，默认关闭。最低价值按奖品名数字识别（如100钻石），无法识别时跳过并记录。卡时间：约15分钟福袋剩4分钟、10分钟剩3分钟、5分钟剩1分钟、1分钟剩约12秒才参与。跳过与等待原因会写入筛选日志。", @[
+        DY778Row(@"启用筛选", @"按下方条件决定是否自动参与", @"switch", @"luckyFilter.enabled", @"line.3.horizontal.decrease.circle"),
+        DY778Row(@"卡时间参与", @"等到临近开奖才参与，见上方说明", @"switch", @"luckyFilter.timing", @"timer"),
+        DY778Row(@"最低价值", @"钻/抖币/元，0表示不限", @"number", @"luckyFilter.minValue", @"diamond"),
+        DY778Row(@"剩余时间下限", @"秒，0表示不限；少于此数跳过", @"number", @"luckyFilter.minRemaining", @"hourglass.bottomhalf.filled"),
+        DY778Row(@"剩余时间上限", @"秒，0表示不限；超过则等待", @"number", @"luckyFilter.maxRemaining", @"hourglass.tophalf.filled"),
+        DY778Row(@"关键词黑名单", @"逗号分隔，命中奖品名或主播名跳过", @"text", @"luckyFilter.blacklist", @"nosign")]);
+}
+static NSDictionary *DY778LuckySearchSection(void) {
+    return DY778Section(@"自动搜索换房（未接通）", @"搜索接口尚未接通：当前版本代码内没有关键词搜索直播间的接口线索，开启不会自动换房。以下设置先行保存，待接口确认后再启用换房循环（入房路由已具备）。", @[
+        DY778Row(@"启用自动搜索换房", @"未接通，开启暂不生效", @"switch", @"luckyFilter.searchEnabled", @"magnifyingglass"),
+        DY778Row(@"搜索关键词", @"逗号分隔", @"text", @"luckyFilter.searchKeywords", @"text.magnifyingglass"),
+        DY778Row(@"每房停留秒数", @"接通后生效", @"number", @"luckyFilter.staySeconds", @"clock"),
+        DY778Row(@"换房间隔秒数", @"至少5秒，接通后生效", @"number", @"luckyFilter.switchInterval", @"arrow.triangle.2.circlepath")]);
+}
 static BOOL DY778StyleRowEnabled(NSDictionary *row) {
     NSString *key=row[@"key"];
     if ([row[@"kind"] isEqual:@"commentSymbol"] || [key isEqual:@"resetCommentSymbols"] || [key isEqual:@"addCommentSymbol"])
@@ -1011,6 +1027,8 @@ static NSString *DY778CommentPreviewIssue(NSString *sample) {
             DY778Section(@"自动参与", @"指定评论及已确认免费的购物粉丝团任务会自动处理。活动按钮明确写有“关注主播”时，助手会核验本场主播并提交一次关注；参与任务可能附带关注主播，请确认能够接受后再启用。不会伪造报名成功或自动取消已有关注。观看时长任务会在其他条件可满足且剩余时间足够时等待，达标后核对官方资格并自动参与；后台暂停计时，切房重新核对。每步按设置等待，默认0.3秒；已保存的等待时间保持原值。切房、退后台或关闭助手会停止当前任务。", @[
                 DY778Range(@"操作等待时间", @"superLucky.delay", 0, 5, @"秒")]),
             DY778TimingSection(@"superLucky"),
+            DY778LuckyFilterSection(),
+            DY778LuckySearchSection(),
             DY778Section(@"提醒与反馈", @"报名经官方确认后才显示成功对勾，不代表中奖。福袋、红包和超级福袋提示按到达顺序逐条展示，切房或退后台后取消过期提醒。", @[
                 DY778Row(@"开奖前提醒", @"已在对应直播间时不弹窗", @"switch", @"superLucky.drawReminder", @"alarm"),
                 DY778Row(@"提前提醒秒数", @"可输入15–30秒，默认15秒；修改后对尚未提醒的福袋实时生效", @"number", @"superLucky.drawReminderSeconds", @"timer"),
@@ -1194,6 +1212,8 @@ static NSString *DY778CommentPreviewIssue(NSString *sample) {
                 DY778Row(@"发现福袋时弹窗", @"确认模式显示；点 X 后仅当前直播间不再提醒", @"switch", @"lucky.prompt", @"rectangle.on.rectangle"),
                 DY778Range(@"操作等待时间", @"lucky.delay", .5, 5, @"秒")]),
             DY778TimingSection(@"lucky"),
+            DY778LuckyFilterSection(),
+            DY778LuckySearchSection(),
             DY778Section(@"额外参与条件", @"两项独立，默认关闭。粉丝团步骤仅限明确标价 1 钻的新加入；实际扣费以官方记录为准，等级不足或无法核实条件时跳过。", @[
                 DY778Row(@"加入粉丝团（1 钻）", @"自动模式下，按条件评论后可花 1 钻入团。遇到本场对应的支付提示会选择「确认并不再提醒」，官方后续可能不再提醒。", @"switch", @"lucky.allowFanJoin", @"star.circle"),
                 DY778Row(@"允许自动关注主播", @"关闭时拦截关注条件并跳过本场；默认关闭。开启后仅在当前福袋面板出现明确的关注步骤时执行。", @"switch", @"lucky.allowFollow", @"person.badge.plus")]),
@@ -1927,9 +1947,13 @@ static NSString *DY778CommentPreviewIssue(NSString *sample) {
             NSDictionary *pattern=DY778CommentPresetPatterns()[index];
             cell.detailTextLabel.text=[NSString stringWithFormat:@"%@ · %@",pattern[@"name"],pattern[@"hint"]];
         }
+    } else if ([kind isEqualToString:@"text"]) {
+        NSString *value = DY778String(key);
+        cell.detailTextLabel.text = value.length ? value : @"未设置 · 点击输入";
     } else if ([kind isEqualToString:@"number"]) {
         long long value = (long long)DY778Number(key);
         NSString *unit = [key isEqualToString:@"liveLike.target"] ? @"次" : ([key hasSuffix:@"MB"] ? @"MB" : ([key hasSuffix:@"retentionDays"] ? @"天" : @"条"));
+        if ([key hasPrefix:@"luckyFilter."]) unit = [key isEqualToString:@"luckyFilter.minValue"] ? @"价值" : @"秒";
         if ([key isEqualToString:@"liveLike.target"]) value = DY778LiveLikeTarget(DY778Number(key));
         if ([key isEqual:@"livePoints.checkMinutes"]) { value=DY778LivePointsMinutes(DY778Number(key)); unit=@"分钟"; }
         if (DY778TimingNumberKey(key)) unit=@"秒";
@@ -2175,6 +2199,25 @@ static NSString *DY778CommentPreviewIssue(NSString *sample) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)editText:(NSDictionary *)row {
+    NSString *key = row[@"key"];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:row[@"title"]
+        message:@"多个关键词用逗号分隔，留空保存表示不设置。" preferredStyle:UIAlertControllerStyleAlert];
+    alert.overrideUserInterfaceStyle = DY778InterfaceStyle(); alert.view.tintColor = DY778Accent();
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = DY778String(key); field.placeholder = @"例如：手机,平板";
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.clearButtonMode = UITextFieldViewModeWhileEditing; field.accessibilityLabel = row[@"title"];
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        NSString *value = weakAlert.textFields.firstObject.text ?: @"";
+        if (value.length > 512) value = [value substringToIndex:512];
+        DY778Set(key, value);
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
 - (void)editNumber:(NSDictionary *)row {
     NSString *key = row[@"key"]; self.numberKey = key;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:row[@"title"]
@@ -2574,6 +2617,7 @@ static NSString *DY778CommentPreviewIssue(NSString *sample) {
     if ([key isEqualToString:@"resetLivePreviewPosition"]) { DY778ResetLivePreviewPosition(); DY778SuccessToast(@"已恢复各页面直播卡片的默认位置"); return; }
     if ([kind isEqualToString:@"nav"]) { DY778PresentController(self, DY778SettingsPageController(key)); return; }
     if ([kind isEqualToString:@"number"]) { [self editNumber:row]; return; }
+    if ([kind isEqualToString:@"text"]) { [self editText:row]; return; }
     if ([kind isEqualToString:@"choice"]) {
         UIAlertController *sheet = [UIAlertController alertControllerWithTitle:row[@"title"] message:nil preferredStyle:UIAlertControllerStyleActionSheet];
         sheet.overrideUserInterfaceStyle = DY778InterfaceStyle(); sheet.view.tintColor = DY778Accent();

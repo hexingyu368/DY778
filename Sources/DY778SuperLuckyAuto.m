@@ -1,6 +1,7 @@
 // 项目许可见 LICENSE，第三方声明见 NOTICE。
 #import "DY778SuperLuckyAuto.h"
 #import "DY778SuperLuckyPolicy.h"
+#import "DY778LuckyFilter.h"
 #include <math.h>
 
 static NSString *SLAText(id value) {
@@ -127,6 +128,30 @@ static NSDictionary *SLADetail(NSDictionary *response) {
     }
     double server=SLANumber(r,@"serverTime")+MAX(0,now-SLANumber(r,@"detailAt"));
     NSDictionary *plan=DY778SLParticipationPlanWithWatchTime(detail,_room,SLAText([_seed objectForKey:@"activityID"]),server,server,[self watchedAtTime:now]);
+    // 福袋筛选与卡时间：仅拦截尚未参与的可执行动作，已参与/已过期不干预。
+    if ([@[@"comment",@"shopFans",@"startWatch",@"watch",@"participate"] containsObject:[plan objectForKey:@"action"]]) {
+        double remaining=SLANumber(plan,@"remainingSeconds");
+        if (![r objectForKey:@"filterInitialRemaining"] && remaining>0)
+            [r setObject:@(remaining) forKey:@"filterInitialRemaining"];
+        NSDictionary *owner=[[detail objectForKey:@"owner"] isKindOfClass:NSDictionary.class] ? [detail objectForKey:@"owner"] : @{};
+        NSString *anchor=SLAText([detail objectForKey:@"anchor_name"]);
+        if (!anchor.length) anchor=SLAText([owner objectForKey:@"nickname"]);
+        NSDictionary *filter=DY778LuckyFilterEvaluate([plan objectForKey:@"title"],anchor,
+            [plan objectForKey:@"remainingSeconds"] ? remaining : -1,
+            SLANumber(r,@"filterInitialRemaining"));
+        if (!SLAFlag(filter,@"pass")) {
+            NSString *reason=[filter objectForKey:@"reasonText"];
+            if (![[r objectForKey:@"filterLoggedReason"] isEqual:reason]) {
+                [r setObject:reason ?: @"" forKey:@"filterLoggedReason"];
+                DY778LuckyFilterLog([NSString stringWithFormat:@"超级福袋 %@（%@）",reason,[plan objectForKey:@"title"]]);
+            }
+            NSMutableDictionary *skip=[NSMutableDictionary dictionaryWithDictionary:plan];
+            [skip setObject:@"skip" forKey:@"action"]; [skip setObject:@"lucky-filter" forKey:@"reason"];
+            [skip setObject:reason ?: @"" forKey:@"reasonText"];
+            [skip setObject:[filter objectForKey:@"waitSeconds"] ?: @0 forKey:@"filterWaitSeconds"];
+            [skip setObject:@(NO) forKey:@"watchAdmitted"]; return skip;
+        }
+    }
     double delay=isfinite(_operationDelay) ? MAX(0,MIN(5,_operationDelay)) : 0;
     if (SLAFlag(plan,@"watchAdmitted") && SLANumber(plan,@"remainingSeconds")<=SLANumber(plan,@"watchRemainingSeconds")+MAX(2,delay+1)) {
         NSMutableDictionary *skip=[NSMutableDictionary dictionaryWithDictionary:plan];
@@ -197,8 +222,10 @@ static NSDictionary *SLADetail(NSDictionary *response) {
     }
     if ([action isEqual:@"expired"]) { [self status:@"expired" text:[plan objectForKey:@"reasonText"]]; return nil; }
     if ([action isEqual:@"skip"]) {
-        [self status:@"skipped" text:[plan objectForKey:@"reasonText"]];
+        double filterWait=SLANumber(plan,@"filterWaitSeconds");
+        [self status:filterWait>0 ? @"waiting" : @"skipped" text:[plan objectForKey:@"reasonText"]];
         _nextWakeTime=SLANumber(r,@"nextRead");
+        if (filterWait>0) _nextWakeTime=MIN(_nextWakeTime>now ? _nextWakeTime : now+filterWait, now+MAX(0.5,filterWait));
         return now>=_nextWakeTime ? [self readAtTime:now] : nil;
     }
     NSMutableDictionary *attempts=[r objectForKey:@"attempts"];
