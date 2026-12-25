@@ -311,17 +311,17 @@ static BOOL DY778TouchTap(UIView *view, NSString *what) {
         @catch (__unused NSException *exception) {}
         NSSet<UITouch *> *set = [NSSet setWithObject:touch];
         for (UIGestureRecognizer *gesture in view.gestureRecognizers ?: @[]) {
-            @try { [gesture touchesBegan:set withEvent:nil]; }
+            @try { [(id)gesture touchesBegan:set withEvent:(id)nil]; }
             @catch (__unused NSException *exception) {}
         }
-        [view touchesBegan:set withEvent:nil];
+        [(id)view touchesBegan:set withEvent:(id)nil];
         @try { [touch setValue:@(UITouchPhaseEnded) forKey:@"phase"]; }
         @catch (__unused NSException *exception) {}
         for (UIGestureRecognizer *gesture in view.gestureRecognizers ?: @[]) {
-            @try { [gesture touchesEnded:set withEvent:nil]; }
+            @try { [(id)gesture touchesEnded:set withEvent:(id)nil]; }
             @catch (__unused NSException *exception) {}
         }
-        [view touchesEnded:set withEvent:nil];
+        [(id)view touchesEnded:set withEvent:(id)nil];
         DY778PatrolLog([NSString stringWithFormat:
             @"點擊嘗試[touches] %@（%@，%.0f,%.0f）", what,
             NSStringFromClass(view.class), inWindow.x, inWindow.y]);
