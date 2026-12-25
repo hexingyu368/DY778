@@ -112,8 +112,10 @@ static NSDictionary *DY778LuckyFilterSection(void) {
         DY778Row(@"最低价值", @"钻/抖币/元，0表示不限", @"number", @"luckyFilter.minValue", @"diamond"),
         DY778Row(@"剩余时间下限", @"秒，0表示不限；少于此数跳过", @"number", @"luckyFilter.minRemaining", @"hourglass.bottomhalf.filled"),
         DY778Row(@"剩余时间上限", @"秒，0表示不限；超过上限直接跳过", @"number", @"luckyFilter.maxRemaining", @"hourglass.tophalf.filled"),
-        DY778Row(@"开启黑白名单筛选", @"关闭只停用筛选，下方黑白名单等参数保留不清空；开启按保存的参数筛选", @"switch", @"luckyFilter.enabled", @"line.3.horizontal.decrease.circle"),
+        DY778Row(@"开启筛选总开关", @"关闭只停用全部筛选，下方黑白名单等参数保留不清空；开启按保存的参数筛选", @"switch", @"luckyFilter.enabled", @"line.3.horizontal.decrease.circle"),
+        DY778Row(@"开启黑名单筛选", @"关闭只停用黑名单，下方黑名单关键词保留不清空", @"switch", @"luckyFilter.blacklistEnabled", @"nosign"),
         DY778Row(@"关键词黑名单", @"逗号分隔，命中奖品名或主播名跳过", @"text", @"luckyFilter.blacklist", @"nosign"),
+        DY778Row(@"开启白名单筛选", @"关闭只停用白名单，下方白名单关键词保留不清空", @"switch", @"luckyFilter.whitelistEnabled", @"checkmark.circle"),
         DY778Row(@"关键词白名单", @"逗号分隔，填了只参加奖品名或主播名命中白名单的福袋，黑名单优先", @"text", @"luckyFilter.whitelist", @"checkmark.circle")]);
 }
 static NSDictionary *DY778LuckySearchSection(void) {

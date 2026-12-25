@@ -17,7 +17,7 @@
 #import "DY778ListClear.h"
 #import <math.h>
 
-NSString *const DY778Version = @"1.1-43";
+NSString *const DY778Version = @"1.1-44";
 #ifndef DY778_BUILD_TIME
 #define DY778_BUILD_TIME "未记录"
 #endif
@@ -96,6 +96,7 @@ NSDictionary *DY778DefaultValues(void) {
         @"superLucky.notifyResult": @NO, @"superLucky.haptics": @NO, @"superLucky.compact": @NO, @"superLucky.delay": @0.3,
         @"luckyFilter.enabled": @NO, @"luckyFilter.minValue": @0, @"luckyFilter.minRemaining": @0,
         @"luckyFilter.maxRemaining": @0, @"luckyFilter.blacklist": @"", @"luckyFilter.whitelist": @"", @"luckyFilter.timing": @NO,
+        @"luckyFilter.blacklistEnabled": @YES, @"luckyFilter.whitelistEnabled": @YES,
         @"luckyFilter.searchEnabled": @NO, @"luckyFilter.searchKeywords": @"",
         @"luckyFilter.patrolKeyword": @"渔具直播间",
         @"luckyFilter.staySeconds": @10, @"luckyFilter.switchInterval": @2,

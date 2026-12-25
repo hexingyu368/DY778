@@ -47,14 +47,16 @@ NSDictionary *DY778LuckyFilterEvaluate(NSString *title, NSString *anchor,
     if (!DY778Bool(@"luckyFilter.enabled"))
         return @{@"pass": @YES, @"waitSeconds": @0, @"reasonText": @""};
     NSString *name = title ?: @"", *host = anchor ?: @"";
-    for (NSString *word in DY778FilterKeywords(DY778String(@"luckyFilter.blacklist"))) {
-        if ([name rangeOfString:word options:NSCaseInsensitiveSearch].location != NSNotFound ||
-            [host rangeOfString:word options:NSCaseInsensitiveSearch].location != NSNotFound)
-            return @{@"pass": @NO, @"waitSeconds": @0,
-                @"reasonText": [NSString stringWithFormat:@"筛选跳过：命中黑名单关键词「%@」", word]};
+    if (DY778Bool(@"luckyFilter.blacklistEnabled")) {
+        for (NSString *word in DY778FilterKeywords(DY778String(@"luckyFilter.blacklist"))) {
+            if ([name rangeOfString:word options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                [host rangeOfString:word options:NSCaseInsensitiveSearch].location != NSNotFound)
+                return @{@"pass": @NO, @"waitSeconds": @0,
+                    @"reasonText": [NSString stringWithFormat:@"筛选跳过：命中黑名单关键词「%@」", word]};
+        }
     }
     NSArray<NSString *> *whitelist = DY778FilterKeywords(DY778String(@"luckyFilter.whitelist"));
-    if (whitelist.count) {
+    if (DY778Bool(@"luckyFilter.whitelistEnabled") && whitelist.count) {
         BOOL hit = NO;
         for (NSString *word in whitelist) {
             if ([name rangeOfString:word options:NSCaseInsensitiveSearch].location != NSNotFound ||

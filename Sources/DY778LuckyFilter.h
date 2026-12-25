@@ -7,7 +7,9 @@
 //   luckyFilter.minValue         number 最低价值（钻/抖币/元，按奖品名数字识别），0=不限
 //   luckyFilter.minRemaining     number 开奖剩余秒数下限，0=不限
 //   luckyFilter.maxRemaining     number 开奖剩余秒数上限，0=不限；超过直接跳过本场
+//   luckyFilter.blacklistEnabled BOOL   黑名单开关，默认 YES；关闭只停用黑名单，关键词保留
 //   luckyFilter.blacklist        string 关键词黑名单，逗号分隔，命中奖品名/主播名跳过（优先于白名单）
+//   luckyFilter.whitelistEnabled BOOL   白名单开关，默认 YES；关闭只停用白名单，关键词保留
 //   luckyFilter.whitelist        string 关键词白名单，逗号分隔；非空时只参加奖品名/主播名命中任一词的福袋
 //   luckyFilter.timing           BOOL   卡时间模式，默认 NO
 //   luckyFilter.searchEnabled    BOOL   自动搜索换房开关（搜索接口未接通，见 DY778LuckyFilter.m 说明）
