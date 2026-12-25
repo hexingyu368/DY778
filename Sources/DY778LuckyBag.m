@@ -3544,6 +3544,22 @@ NSString *DY778LuckyStatusSummary(void) {
     else dispatch_sync(dispatch_get_main_queue(), ^{ value = [DY778LuckyCoordinator shared].status; });
     return value ?: @"等待进入直播间";
 }
+NSDictionary *DY778LuckyFilterInfo(void) {
+    if (!DY778Bool(@"lucky.enabled")) return nil;
+    __block NSDictionary *value = nil;
+    void (^read)(void) = ^{
+        DY778LuckyCoordinator *c = [DY778LuckyCoordinator shared];
+        if (!c.lotteryID.length || c.phase == DY778LuckyEnded) return;
+        double now = CACurrentMediaTime();
+        double remaining = c.deadline > now ? c.deadline - now : -1;
+        value = @{@"title": c.prizeTitle ?: @"", @"anchor": c.roomTitle ?: @"",
+                  @"remaining": @(remaining),
+                  @"total": @(c.filterInitialRemaining > 0 ? c.filterInitialRemaining : remaining)};
+    };
+    if (NSThread.isMainThread) read();
+    else dispatch_sync(dispatch_get_main_queue(), read);
+    return value;
+}
 void DY778PresentLuckyPanel(UIViewController *source) {
     DY778LiveMain(^{ DY778LuckyCoordinator *c = [DY778LuckyCoordinator shared]; [c discoverVisibleRoom];
         if ([c contextValid] && DY778LiveSameHierarchy(source, c.host)) [c presentFrom:c.host];

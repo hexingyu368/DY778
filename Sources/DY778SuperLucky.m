@@ -438,6 +438,25 @@ NSString *DY778SuperLuckyStatusSummary(void) {
     else dispatch_sync(dispatch_get_main_queue(), read);
     return value ?: @"等待超级福袋活动";
 }
+NSDictionary *DY778SuperLuckyFilterInfo(void) {
+    if (!DY778Bool(@"superLucky.enabled")) return nil;
+    __block NSDictionary *value = nil;
+    void (^read)(void) = ^{
+        DY778SLCoordinator *c = DY778SLCoordinator.shared;
+        NSDictionary *state = [c displayState] ?: @{};
+        NSString *title = [state[@"title"] isKindOfClass:NSString.class] ? state[@"title"] : @"";
+        BOOL hasActivity = state[@"detail"] != nil || c.entry != nil || c.officialPage != nil ||
+            DY778SLHas(c.lastTexts, @"超级福袋") || DY778SLHas(c.lastTexts, @"团购福袋");
+        if (!hasActivity && !title.length) return;
+        id remaining = state[@"remainingSeconds"];
+        value = @{@"title": title, @"anchor": c.roomTitle ?: @"",
+                  @"remaining": [remaining isKindOfClass:NSNumber.class] ? remaining : @(-1),
+                  @"total": @0};
+    };
+    if (NSThread.isMainThread) read();
+    else dispatch_sync(dispatch_get_main_queue(), read);
+    return value;
+}
 static const char *SLType(const char *type) { while (type && *type && strchr("rnNoORV",*type)) type++; return type ?: ""; }
 static BOOL SLTypeIs(const char *actual,NSString *expected) {
     actual=SLType(actual);

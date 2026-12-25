@@ -51,6 +51,7 @@ typedef NS_ENUM(NSInteger, DY778PatrolState) {
 @property(nonatomic) BOOL roomNoLuckyLogged;
 @property(nonatomic) NSInteger roomExitMissTicks;
 // 入房停留 log 去重：原因變咗或隔 15 秒先再 log，講明停留原因同剩餘時間。
+@property(nonatomic, copy) NSString *roomFilterLogKey;
 @property(nonatomic, copy) NSString *roomStayReason;
 @property(nonatomic) NSTimeInterval roomStayLoggedAt;
 @property(nonatomic, copy) NSString *currentCardIdentity;
@@ -1913,6 +1914,7 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
         self.lastJoinTapAt = 0;
         self.roomNoLuckyLogged = NO;
         self.roomExitMissTicks = 0;
+        self.roomFilterLogKey = nil;
         self.roomStayReason = nil;
         self.roomStayLoggedAt = 0;
         self.roomsVisited = 1;
@@ -1920,7 +1922,7 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
         self.roomSince = CACurrentMediaTime();
         self.stateSince = self.roomSince;
         [self setStatus:@"入房巡邏中"];
-        DY778PatrolLog(@"入房巡邏開始（已喺直播間）：偵測福袋/超級福袋，冇就等10秒再查，仲冇上拉刷下一間");
+        DY778PatrolLog(@"入房巡邏開始（已喺直播間）：偵測福袋/超級福袋並按黑白名單/時間篩選，唔符合即上拉換房，冇福袋等10秒再查，仲冇上拉刷下一間");
         DY778Toast(@"入房巡邏：冇福袋會上拉刷下一間，點紅色掣停止");
         return;
     }
@@ -2446,8 +2448,97 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
             NSString *lucky = DY778LuckyStatusSummary();
             NSString *superLucky = DY778SuperLuckyStatusSummary();
             BOOL superSkippedEarly = [superLucky containsString:@"超级福袋已跳过"];
+            // 入房巡邏關聯黑白名單/價值/剩餘時間上下限/卡時間（1.1-40）：
+            // 偵測到福袋即用 DY778LuckyFilterEvaluate 評估，唔符合即上拉
+            // 換房唔等 10 秒；卡時間等待（waitSeconds>0）就留低等時機；
+            // 已參與等開獎唔受篩選影響。一邊唔符合但另一邊符合/等緊，
+            // 留低等符合嗰邊，唔好白白走咗。
+            BOOL filterLeave = NO;
+            BOOL superFilterBlocked = NO;
+            NSString *filterWaitReason = nil;
+            // 上拉後 2 秒轉場（roomSince 未到）唔評估，免上一間資料未清就誤跳。
+            if (self.inRoomMode && now >= self.roomSince) {
+                BOOL normalPartEarly = [lucky containsString:@"已参与"] ||
+                    [lucky containsString:@"等待开奖"] ||
+                    [lucky containsString:@"参与成功"] ||
+                    [lucky containsString:@"报名成功"];
+                BOOL superPartEarly = [superLucky containsString:@"超级福袋已参与"];
+                BOOL normalEndedEarly = [lucky containsString:@"本场已结束"] ||
+                    [lucky containsString:@"本场已处理"];
+                BOOL superEndedEarly = [superLucky containsString:@"超级福袋已结束"];
+                NSMutableArray<NSString *> *rejected = [NSMutableArray array];
+                BOOL passSide = NO;
+                NSDictionary *normalInfo = DY778LuckyFilterInfo();
+                if (normalInfo) {
+                    self.luckySeen = YES;
+                    if (!normalPartEarly && !normalEndedEarly) {
+                        NSDictionary *filter = DY778LuckyFilterEvaluate(
+                            normalInfo[@"title"], normalInfo[@"anchor"],
+                            [normalInfo[@"remaining"] doubleValue],
+                            [normalInfo[@"total"] doubleValue]);
+                        if ([filter[@"pass"] boolValue]) passSide = YES;
+                        else if ([filter[@"waitSeconds"] doubleValue] > 0) {
+                            passSide = YES;
+                            filterWaitReason = [NSString stringWithFormat:
+                                @"普通福袋%@", filter[@"reasonText"] ?: @"卡時間等待"];
+                        } else {
+                            [rejected addObject:[NSString stringWithFormat:
+                                @"普通福袋%@（%@）", filter[@"reasonText"] ?: @"篩選唔符合",
+                                normalInfo[@"title"] ?: @""]];
+                        }
+                    }
+                } else if ([lucky containsString:@"筛选跳过"] && !normalPartEarly) {
+                    self.luckySeen = YES;
+                    [rejected addObject:[NSString stringWithFormat:@"普通福袋%@", lucky]];
+                }
+                NSDictionary *superInfo = DY778SuperLuckyFilterInfo();
+                if (superInfo) {
+                    self.superSeen = YES;
+                    if (!superPartEarly && !superEndedEarly) {
+                        NSDictionary *filter = DY778LuckyFilterEvaluate(
+                            superInfo[@"title"], superInfo[@"anchor"],
+                            [superInfo[@"remaining"] doubleValue],
+                            [superInfo[@"total"] doubleValue]);
+                        if ([filter[@"pass"] boolValue]) passSide = YES;
+                        else if ([filter[@"waitSeconds"] doubleValue] > 0) {
+                            passSide = YES;
+                            superFilterBlocked = YES;
+                            filterWaitReason = [NSString stringWithFormat:
+                                @"超級福袋%@", filter[@"reasonText"] ?: @"卡時間等待"];
+                        } else {
+                            superFilterBlocked = YES;
+                            [rejected addObject:[NSString stringWithFormat:
+                                @"超級福袋%@（%@）", filter[@"reasonText"] ?: @"篩選唔符合",
+                                superInfo[@"title"] ?: @""]];
+                        }
+                    }
+                } else if (superSkippedEarly && !superPartEarly &&
+                    ([superLucky containsString:@"筛选"] ||
+                     [superLucky containsString:@"黑名单"] ||
+                     [superLucky containsString:@"白名单"] ||
+                     [superLucky containsString:@"价值"] ||
+                     [superLucky containsString:@"剩余"] ||
+                     [superLucky containsString:@"上限"] ||
+                     [superLucky containsString:@"下限"])) {
+                    self.superSeen = YES;
+                    superFilterBlocked = YES;
+                    [rejected addObject:superLucky];
+                }
+                BOOL participatedEarly = normalPartEarly || superPartEarly;
+                filterLeave = rejected.count > 0 && !participatedEarly && !passSide;
+                NSString *logKey = rejected.count
+                    ? [rejected componentsJoinedByString:@"；"] : filterWaitReason;
+                if (logKey.length && ![logKey isEqual:self.roomFilterLogKey]) {
+                    self.roomFilterLogKey = logKey;
+                    DY778PatrolLog(filterLeave
+                        ? [NSString stringWithFormat:@"篩選唔符合，即刻上拉換房：%@", logKey]
+                        : rejected.count
+                        ? [NSString stringWithFormat:@"一邊篩選唔符合但另一邊符合/等緊，留低：%@", logKey]
+                        : [NSString stringWithFormat:@"%@，留低等參與時機", logKey]);
+                }
+            }
             BOOL joinPresent = NO;
-            if (!superSkippedEarly) {
+            if (!superSkippedEarly && !superFilterBlocked) {
                 NSInteger joinCount = self.joinTapCount;
                 NSTimeInterval joinLast = self.lastJoinTapAt;
                 [self scanJoinButtonWithCount:&joinCount lastTap:&joinLast present:&joinPresent];
@@ -2543,18 +2634,20 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
             // 任一边筛选跳过且已见的福袋都完成：面板开着也离开换下一间，
             // 不等一键参与按钮消失（跳过时也不会再点它）。
             BOOL skippedLeave = seenAny && allDone && (normalSkipped || superSkipped);
-            BOOL shouldLeave = skippedLeave ||
+            BOOL shouldLeave = filterLeave || skippedLeave ||
                 (((seenAny && allDone) || (!seenAny && elapsed >= stay)) &&
                 !joinPresent) || joinExhausted || elapsed >= hardCap;
             // 入房模式每間最少停 10 秒先再查/上拉，唔受 switchInterval
             // （切換間隔 2 秒）影響；轉場嗰 2 秒 roomSince 未到都計入。
-            if (self.inRoomMode && elapsed < 10) shouldLeave = NO;
+            // 篩選唔符合唔等 10 秒，即刻換房（filterLeave 豁免）。
+            if (self.inRoomMode && elapsed < 10 && !filterLeave) shouldLeave = NO;
             if (self.inRoomMode && !shouldLeave) {
                 NSInteger remainNormal = DY778PatrolRemainingSeconds(lucky);
                 NSInteger remainSuper = DY778PatrolRemainingSeconds(superLucky);
                 NSInteger remain = MAX(remainNormal, remainSuper);
-                NSString *reason = elapsed < 10 ? @"未滿最少停留10秒" :
-                    participatedWaiting ? @"已參與，等開獎/福袋結束" :
+                NSString *reason = participatedWaiting ? @"已參與，等開獎/福袋結束" :
+                    filterWaitReason.length ? filterWaitReason :
+                    elapsed < 10 ? @"未滿最少停留10秒" :
                     joinPresent ? @"一鍵參與面板開著，等參與" :
                     !seenAny ? @"未偵測到福袋，等滿10秒再查" :
                     @"有福袋未完成，等參與/結束";
@@ -2588,6 +2681,7 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
                     self.lastJoinTapAt = 0;
                     self.roomNoLuckyLogged = NO;
                     self.roomExitMissTicks = 0;
+                    self.roomFilterLogKey = nil;
                     self.roomStayReason = nil;
                     self.roomStayLoggedAt = 0;
                     // 畀 2 秒轉場，之後先開始計 10 秒偵測窗。
