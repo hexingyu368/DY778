@@ -104,7 +104,7 @@ static NSDictionary *SLADetail(NSDictionary *response) {
     }
 }
 - (NSDictionary *)planAtTime:(NSTimeInterval)now {
-    NSDictionary *r=[self record], *detail=[r objectForKey:@"detail"];
+    NSMutableDictionary *r=[self record]; NSDictionary *detail=[r objectForKey:@"detail"];
     if (!detail) return nil;
 
     NSMutableArray *tasks=[NSMutableArray new];
