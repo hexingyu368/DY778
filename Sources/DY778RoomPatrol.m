@@ -39,7 +39,10 @@ typedef NS_ENUM(NSInteger, DY778PatrolState) {
 @property(nonatomic) NSTimeInterval lastSearchTapAt;
 @property(nonatomic, weak) UIView *currentCardView;
 @property(nonatomic) BOOL currentIsLynxCard;
-@property(nonatomic) BOOL cardGestureRetryTried;
+// Lynx 卡逐種方法重試：第幾次（1 accessibility 本身、2 accessibility
+// 祖先、3 手勢、4 sendActions）；identity 用嚟喺卡被回收時重新搵返。
+@property(nonatomic) NSInteger cardTapAttempt;
+@property(nonatomic, copy) NSString *currentCardIdentity;
 + (instancetype)shared;
 @end
 
@@ -312,7 +315,9 @@ static BOOL DY778AccessibilityTap(UIView *view, NSString *what) {
     return NO;
 }
 // method: -1 全部（手勢→accessibility→control）；0 手勢；1 accessibility；
-// 2 sendActions。指定方法時唔會被前一種「假成功」截住，畀重試逐種試。
+// 2 sendActions；3 accessibility 只試祖先（跳過元素本身，畀卡片重試
+// 分開「本身」同「祖先」兩種方法）。指定方法時唔會被前一種「假成功」
+// 截住，畀重試逐種試。
 static BOOL DY778ClickChainMethod(UIView *view, UIWindow *window,
                                   NSString *what, NSInteger maxLevels,
                                   NSInteger method) {
@@ -326,6 +331,11 @@ static BOOL DY778ClickChainMethod(UIView *view, UIWindow *window,
             if (DY778FireGesturesOnView(level, what)) return YES;
     if (method < 0 || method == 1)
         for (UIView *level in levels)
+            if (DY778AccessibilityTap(level, what)) return YES;
+    if (method == 3)
+        for (UIView *level in [levels subarrayWithRange:
+                 NSMakeRange(MIN((NSUInteger)1, levels.count),
+                             levels.count - MIN((NSUInteger)1, levels.count))])
             if (DY778AccessibilityTap(level, what)) return YES;
     if (method < 0 || method == 2)
         for (UIView *level in levels) {
@@ -708,6 +718,9 @@ static NSArray<UIView *> *DY778FindLynxLiveCards(UIWindow *window,
         if (frame.origin.y < 120 ||
             frame.origin.y > window.bounds.size.height - 80) return NO;
         NSString *label = view.accessibilityLabel ?: @"";
+        // 搜索建議 chip（如「…正在直播中搜索，按钮」）唔係直播卡，跳過。
+        if ([label containsString:@"搜索，按钮"] ||
+            [label containsString:@"搜索,按钮"]) return NO;
         if (![label containsString:@"头像"] &&
             ![label containsString:@"直播中"]) return NO;
         if (DY778PatrolTextIsPaid(label)) return NO;
@@ -954,8 +967,9 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
     self.scrollRounds = 0;
     self.searchAttempts = 0;
     self.currentCardView = nil;
+    self.currentCardIdentity = nil;
     self.currentIsLynxCard = NO;
-    self.cardGestureRetryTried = NO;
+    self.cardTapAttempt = 0;
     self.liveTabTapped = NO;
     NSString *keyword = [self patrolKeyword];
     UIScrollView *list = DY778LargestList(window);
@@ -1256,6 +1270,58 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
         }
     } @catch (__unused NSException *exception) {}
 }
+// Lynx 卡逐種方法入房（仿直播分頁重試）：真機 1.1-26 手勢觸發成功但
+// handler 靠觸摸座標，入唔到房。依次試 accessibility 本身 →
+// accessibility 祖先 → 手勢 → sendActions，每次等 4 秒驗證入房先試
+// 下一種，log 講明邊種方法。回傳點擊有冇派發成功。
+- (BOOL)tapCurrentCardAttempt:(NSInteger)attempt window:(UIWindow *)window {
+    UIView *card = self.currentCardView;
+    if (!card.window && self.currentCardIdentity.length) {
+        // Lynx 卡可能已被回收重建，用 label 重新搵返同一張。
+        for (UIView *candidate in DY778FindLynxLiveCards(window, self.button))
+            if ([(candidate.accessibilityLabel ?: @"")
+                    isEqual:self.currentCardIdentity]) {
+                card = candidate;
+                self.currentCardView = candidate;
+                break;
+            }
+    }
+    NSArray<NSString *> *methodNames = @[@"accessibility本身",
+        @"accessibility祖先", @"手势", @"sendActions"];
+    NSString *methodName = (attempt >= 1 && attempt <= 4)
+        ? methodNames[attempt - 1] : @"未知";
+    if (!card.window) {
+        DY778PatrolLog([NSString stringWithFormat:
+            @"点直播卡片第 %ld/4 次（方法 %@）卡片已不在画面，跳过此方法",
+            (long)attempt, methodName]);
+        return NO;
+    }
+    CGRect frame = [card convertRect:card.bounds toView:window];
+    DY778PatrolLog([NSString stringWithFormat:
+        @"点直播卡片第 %ld/4 次（方法 %@，%@ label=%@ frame=%.0f,%.0f,%.0f,%.0f）",
+        (long)attempt, methodName, NSStringFromClass(card.class),
+        card.accessibilityLabel ?: @"",
+        frame.origin.x, frame.origin.y, frame.size.width, frame.size.height]);
+    BOOL tapped = NO;
+    switch (attempt) {
+        case 1: // accessibilityActivate 卡片元素本身（UILynxView）
+            tapped = DY778ClickChainMethod(card, window, @"直播卡片", 1, 1);
+            break;
+        case 2: // accessibilityActivate 祖先
+            tapped = DY778ClickChainMethod(card, window, @"直播卡片", 10, 3);
+            break;
+        case 3: // 手勢觸發
+            tapped = DY778ClickChainMethod(card, window, @"直播卡片", 10, 0);
+            break;
+        default: // sendActions
+            tapped = DY778ClickChainMethod(card, window, @"直播卡片", 10, 2);
+            break;
+    }
+    DY778PatrolLog([NSString stringWithFormat:
+        @"直播卡片第 %ld 次点击%@（方法 %@），等 4 秒验证是否入房",
+        (long)attempt, tapped ? @"已派发" : @"派发失败", methodName]);
+    return tapped;
+}
 - (void)tick {
     @try { [self tickInner]; }
     @catch (NSException *exception) {
@@ -1298,20 +1364,20 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
                 self.joinTapCount = 0;
                 self.lastJoinTapAt = 0;
                 self.currentCardView = card;
+                self.currentCardIdentity = identity;
                 self.currentIsLynxCard = YES;
-                self.cardGestureRetryTried = NO;
+                self.cardTapAttempt = 1;
                 DY778PatrolLog([NSString stringWithFormat:
                     @"进入第 %ld 间（Lynx 卡片）：%@",
                     (long)(self.roomsVisited + 1),
                     [identity substringToIndex:MIN(identity.length, 40)]]);
-                if (!DY778FireTapGesturesUpwards(card, window,
-                        @"直播卡片", 10)) {
-                    DY778PatrolLog(@"Lynx 卡片手势触发失败，跳过");
-                    continue;
-                }
+                // 第 1 種方法 accessibility 本身；派發失敗都入 Entering
+                // 試埋其餘方法，唔好即刻跳過成間房。
+                BOOL tapped = [self tapCurrentCardAttempt:1 window:window];
                 self.roomsVisited++;
                 self.state = DY778PatrolEntering;
-                self.stateSince = now;
+                // 派發失敗唔使等足 4 秒，下個 tick 試下一種方法。
+                self.stateSince = tapped ? now : now - 4;
                 return;
             }
             if (cards.count) {
@@ -1334,8 +1400,9 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
                 self.joinTapCount = 0;
                 self.lastJoinTapAt = 0;
                 self.currentCardView = cell;
+                self.currentCardIdentity = identity;
                 self.currentIsLynxCard = NO;
-                self.cardGestureRetryTried = NO;
+                self.cardTapAttempt = 1;
                 DY778PatrolLog([NSString stringWithFormat:@"进入第 %ld 间：%@",
                     (long)(self.roomsVisited + 1),
                     [identity substringToIndex:MIN(identity.length, 40)]]);
@@ -1377,30 +1444,34 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
                 self.stateSince = now;
                 return;
             }
-            // 點擊無反應：4 秒未入房就再觸發一次卡片手勢（Lynx 卡）或
-            // 再點一次 cell，唔好停死；再入唔到先換下一張。
-            if (!self.cardGestureRetryTried && now - self.stateSince >= 4 &&
-                self.listView.window) {
-                self.cardGestureRetryTried = YES;
+            // 點擊無反應：每種方法等 4 秒驗證入房。Lynx 卡依次試
+            // accessibility 本身 → 祖先 → 手勢 → sendActions（共 4 種）；
+            // 標準 cell 再點一次。四種都入唔到先換下一張。
+            NSInteger maxAttempts = self.currentIsLynxCard ? 4 : 2;
+            if (self.cardTapAttempt < maxAttempts &&
+                now - self.stateSince >= 4 && self.listView.window) {
                 UIWindow *window = DY778ActiveWindow();
-                BOOL retried = NO;
-                if (self.currentIsLynxCard && window &&
-                    self.currentCardView.window) {
-                    DY778PatrolLog(@"点击卡片无反应，再触发一次卡片手势");
-                    retried = DY778FireTapGesturesUpwards(
-                        self.currentCardView, window, @"直播卡片重试", 10);
+                self.cardTapAttempt++;
+                BOOL tapped = NO;
+                if (self.currentIsLynxCard && window) {
+                    tapped = [self tapCurrentCardAttempt:self.cardTapAttempt
+                                                  window:window];
                 } else if (!self.currentIsLynxCard && self.currentCardView) {
                     DY778PatrolLog(@"点击卡片无反应，再点一次卡片");
-                    retried = DY778TapCell(self.listView, self.currentCardView);
+                    tapped = DY778TapCell(self.listView, self.currentCardView);
                 }
-                if (retried) {
-                    self.stateSince = now;
-                    return;
-                }
+                // 派發成功等 4 秒驗證；派發失敗下個 tick 試下一種。
+                self.stateSince = tapped ? now : now - 4;
+                return;
             }
-            if (now - self.stateSince >= 8) {
-                DY778PatrolLog(@"入房超时，继续下一间");
+            if (self.cardTapAttempt >= maxAttempts &&
+                now - self.stateSince >= 4) {
+                DY778PatrolLog(self.currentIsLynxCard
+                    ? @"入房超时（4 种方法都试过），继续下一间"
+                    : @"入房超时，继续下一间");
                 self.currentCardView = nil;
+                self.currentCardIdentity = nil;
+                self.cardTapAttempt = 0;
                 self.state = DY778PatrolPick;
                 self.stateSince = now;
             }
