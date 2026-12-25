@@ -4,7 +4,8 @@
 #import "DY778RadarModel.h"
 #import <objc/message.h>
 
-// 1.1-14：侦查闪退修复（背景队列+逐类保护）；TTNet/AWE hook 仍抓不到搜索请求，加类名侦查 dump 搜索/直播相关
+// 1.1-15：侦查确认 TTNet 另有 requestModel/requestWithConfig 入口，搜索请求未经 requestForJSONWithResponse；
+// 加 hook 这两个入口，记录 model/config 类名与 url/path/params 等属性（脱敏截断）。
 // 类与方法名，确认真实入口。cookie/token/密码/session/device id 等敏感字段
 // 一律打码，值截断。不记录请求头，不记录响应，不读用户数据。
 
@@ -237,6 +238,91 @@ static id DY778CaptureTTNet(id self, SEL _cmd, id url, id params, id method,
         : nil;
 }
 
+
+// model/config 对象描述：尝试读 url/path/requestURL/params/parameters/method 等
+// 对象型属性（先查返回类型编码为 @ 才调用，@try 保护），值脱敏截断；
+// 一个都读不到就记类名 + 脱敏 description 截断。
+static NSString *DY778CaptureObjectValue(NSString *name, id value) {
+    if (!value) return @"<nil>";
+    if ([value isKindOfClass:NSString.class])
+        return DY778CaptureSensitiveName(name) ? @"<masked>"
+            : DY778CaptureSanitize(value);
+    if ([value isKindOfClass:NSURL.class])
+        return DY778CaptureSensitiveName(name) ? @"<masked>"
+            : DY778CaptureSanitize([(NSURL *)value absoluteString]);
+    if ([value isKindOfClass:NSDictionary.class]) {
+        NSString *params = DY778CaptureDictParams(value);
+        return params.length ? params : @"<empty dict>";
+    }
+    if ([value isKindOfClass:NSNumber.class])
+        return DY778CaptureValue(name, [(NSNumber *)value stringValue]);
+    if ([value isKindOfClass:NSArray.class])
+        return [NSString stringWithFormat:@"<NSArray %lu>",
+            (unsigned long)[(NSArray *)value count]];
+    return [NSString stringWithFormat:@"<%@> %@",
+        NSStringFromClass([value class]),
+        DY778CaptureSanitize([value description])];
+}
+
+static void DY778CaptureRecordObject(NSString *label, id object) {
+    if (!object || !DY778Bool(@"searchCapture.enabled")) return;
+    NSMutableArray<NSString *> *parts = [NSMutableArray new];
+    for (NSString *name in @[@"url", @"URL", @"path", @"requestURL",
+            @"requestUrl", @"params", @"parameters", @"method", @"httpMethod"]) {
+        @try {
+            SEL sel = NSSelectorFromString(name);
+            if (![object respondsToSelector:sel]) continue;
+            Method method = class_getInstanceMethod([object class], sel);
+            if (!method) continue;
+            char *returnType = method_copyReturnType(method);
+            BOOL objectReturn = returnType && returnType[0] == '@';
+            if (returnType) free(returnType);
+            if (!objectReturn) continue;
+            id value = ((id (*)(id, SEL))objc_msgSend)(object, sel);
+            if (!value) continue;
+            [parts addObject:[NSString stringWithFormat:@"%@=%@",
+                name, DY778CaptureObjectValue(name, value)]];
+        } @catch (__unused NSException *exception) { continue; }
+    }
+    if (parts.count) {
+        DY778CaptureAppend([NSString stringWithFormat:@"[%@] %@ %@",
+            label, NSStringFromClass([object class]),
+            [parts componentsJoinedByString:@" "]]);
+    } else {
+        DY778CaptureAppend([NSString stringWithFormat:@"[%@] %@ %@",
+            label, NSStringFromClass([object class]),
+            DY778CaptureSanitize([object description])]);
+    }
+}
+
+typedef id (*DY778CaptureTTModelIMP)(id, SEL, id, id);
+static DY778CaptureTTModelIMP DY778CaptureOriginalTTModel;
+static id DY778CaptureTTModel(id self, SEL _cmd, id model, id callback) {
+    @try { DY778CaptureRecordObject(@"model", model); }
+    @catch (__unused NSException *exception) {}
+    return DY778CaptureOriginalTTModel
+        ? DY778CaptureOriginalTTModel(self, _cmd, model, callback) : nil;
+}
+
+typedef id (*DY778CaptureTTConfigIMP)(id, SEL, id, id, id, BOOL);
+static DY778CaptureTTConfigIMP DY778CaptureOriginalTTConfig;
+static id DY778CaptureTTConfig(id self, SEL _cmd, id config, id completion,
+    id completionObserver, BOOL autoResume) {
+    @try { DY778CaptureRecordObject(@"config", config); }
+    @catch (__unused NSException *exception) {}
+    return DY778CaptureOriginalTTConfig
+        ? DY778CaptureOriginalTTConfig(self, _cmd, config, completion,
+            completionObserver, autoResume) : nil;
+}
+
+// 验方法存在且参数个数吻合（不估返回类型，model/config 入口返回型未知）。
+static BOOL DY778CaptureMethodExists(Class cls, NSString *name,
+        unsigned int argumentCount) {
+    if (!cls || !name.length) return NO;
+    Method method = class_getInstanceMethod(cls, NSSelectorFromString(name));
+    return method && method_getNumberOfArguments(method) == argumentCount + 2;
+}
+
 typedef id (*DY778CaptureAWEIMP)(id, SEL, id, id, BOOL, id);
 static DY778CaptureAWEIMP DY778CaptureOriginalAWEGet;
 static id DY778CaptureAWEGet(id self, SEL _cmd, id url, id params,
@@ -450,6 +536,7 @@ void DY778InstallSearchCaptureHooks(void) {
 
         // TTNet 自研栈：先检查类/方法/签名存在才 hook，不估 selector。
         BOOL ttnet = NO, awe = NO, aweGetModel = NO, awePostModel = NO;
+        BOOL model = NO, config = NO;
         Class ttClass = NSClassFromString(@"TTNetworkManagerChromium");
         NSString *ttName = @"requestForJSONWithResponse:params:method:needCommonParams:callback:";
         id ttInstance = nil;
@@ -460,6 +547,16 @@ void DY778InstallSearchCaptureHooks(void) {
                 DY778RadarHasMethod(ttInstance, ttName, "@", "@@@C@")))
             ttnet = DY778Hook(ttClass, NSSelectorFromString(ttName),
                 (IMP)DY778CaptureTTNet, (IMP *)&DY778CaptureOriginalTTNet);
+        // 1.1-15：搜索疑走 model/config 入口，先验存在+参数个数才 hook。
+        NSString *modelName = @"requestModel:callback:";
+        if (DY778CaptureMethodExists(ttClass, modelName, 2))
+            model = DY778Hook(ttClass, NSSelectorFromString(modelName),
+                (IMP)DY778CaptureTTModel, (IMP *)&DY778CaptureOriginalTTModel);
+        NSString *configName =
+            @"requestWithConfig:completion:completionObserver:autoResume:";
+        if (DY778CaptureMethodExists(ttClass, configName, 4))
+            config = DY778Hook(ttClass, NSSelectorFromString(configName),
+                (IMP)DY778CaptureTTConfig, (IMP *)&DY778CaptureOriginalTTConfig);
         Class aweClass = NSClassFromString(@"AWENetworkService");
         if (aweClass) {
             Class aweMeta = object_getClass(aweClass);
@@ -478,15 +575,17 @@ void DY778InstallSearchCaptureHooks(void) {
                     (IMP)DY778CaptureAWEPostModel, (IMP *)&DY778CaptureOriginalAWEPostModel);
         }
         DY778RecordHook(@"searchCapture.ttnet", ttnet);
+        DY778RecordHook(@"searchCapture.model", model);
+        DY778RecordHook(@"searchCapture.config", config);
         DY778RecordHook(@"searchCapture.awe", awe);
         DY778RecordHook(@"searchCapture.aweGetModel", aweGetModel);
         DY778RecordHook(@"searchCapture.awePostModel", awePostModel);
         // 安装标记：不受开关过滤，只写一次（dispatch_once），
         // 令用户在记录页能确认 hook 是否装上。
         DY778CaptureAppend([NSString stringWithFormat:
-            @"[hook installed resume=%d dataTask=%d dataTaskURL=%d upload=%d connAsync=%d connSync=%d ttnet=%d awe=%d aweGetModel=%d awePostModel=%d]",
+            @"[hook installed resume=%d dataTask=%d dataTaskURL=%d upload=%d connAsync=%d connSync=%d ttnet=%d model=%d config=%d awe=%d aweGetModel=%d awePostModel=%d]",
             resume, dataTask, dataTaskURL, upload, connAsync, connSync,
-            ttnet, awe, aweGetModel, awePostModel]);
+            ttnet, model, config, awe, aweGetModel, awePostModel]);
     });
 }
 
