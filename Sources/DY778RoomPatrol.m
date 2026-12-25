@@ -50,9 +50,37 @@ typedef NS_ENUM(NSInteger, DY778PatrolState) {
 @property(nonatomic) BOOL inRoomMode;
 @property(nonatomic) BOOL roomNoLuckyLogged;
 @property(nonatomic) NSInteger roomExitMissTicks;
+// 入房停留 log 去重：原因變咗或隔 15 秒先再 log，講明停留原因同剩餘時間。
+@property(nonatomic, copy) NSString *roomStayReason;
+@property(nonatomic) NSTimeInterval roomStayLoggedAt;
 @property(nonatomic, copy) NSString *currentCardIdentity;
 + (instancetype)shared;
 @end
+
+
+// 由福袋狀態文字抽剩餘秒數（「MM:SS 后开奖」「剩余 MM:SS」「N秒后开奖」），
+// 抽唔到回 -1。只用嚟 log 同判斷等開獎，唔當官方倒計時。
+static NSInteger DY778PatrolRemainingSeconds(NSString *text) {
+    if (!text.length) return -1;
+    @try {
+        NSRegularExpression *clock = [NSRegularExpression
+            regularExpressionWithPattern:@"(\\d{1,3}):(\\d{2})" options:0 error:nil];
+        NSTextCheckingResult *match = [clock firstMatchInString:text options:0
+            range:NSMakeRange(0, text.length)];
+        if (match && match.numberOfRanges >= 3) {
+            NSInteger minutes = [[text substringWithRange:[match rangeAtIndex:1]] integerValue];
+            NSInteger seconds = [[text substringWithRange:[match rangeAtIndex:2]] integerValue];
+            if (seconds < 60) return minutes * 60 + seconds;
+        }
+        NSRegularExpression *plain = [NSRegularExpression
+            regularExpressionWithPattern:@"(\\d{1,4})\\s*秒" options:0 error:nil];
+        match = [plain firstMatchInString:text options:0
+            range:NSMakeRange(0, text.length)];
+        if (match && match.numberOfRanges >= 2)
+            return [[text substringWithRange:[match rangeAtIndex:1]] integerValue];
+    } @catch (__unused NSException *exception) {}
+    return -1;
+}
 
 static void DY778PatrolLog(NSString *message) {
     DY778LuckyFilterLog([@"[巡房] " stringByAppendingString:message ?: @""]);
@@ -1885,6 +1913,8 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
         self.lastJoinTapAt = 0;
         self.roomNoLuckyLogged = NO;
         self.roomExitMissTicks = 0;
+        self.roomStayReason = nil;
+        self.roomStayLoggedAt = 0;
         self.roomsVisited = 1;
         self.state = DY778PatrolInRoom;
         self.roomSince = CACurrentMediaTime();
@@ -2443,6 +2473,30 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
             BOOL normalSkipped = [lucky containsString:@"筛选跳过"] ||
                 [lucky containsString:@"本场已跳过"];
             BOOL superSkipped = superSkippedEarly;
+            // 已參與唔等於完成：入房巡邏要留低等開獎/福袋結束先上拉。
+            // （1.1-38 將「已參與」計入 allDone，參與完約 2 秒就跳走。）
+            BOOL normalEnded = [lucky containsString:@"本场已结束"] ||
+                [lucky containsString:@"本场已处理"];
+            BOOL superEnded = [superLucky containsString:@"超级福袋已结束"];
+            BOOL normalParticipated = !normalEnded &&
+                ([lucky containsString:@"已参与"] ||
+                 [lucky containsString:@"等待开奖"] ||
+                 [lucky containsString:@"参与成功"] ||
+                 [lucky containsString:@"报名成功"]);
+            // 一鍵參與撳咗且按鈕消失又未結束：當已參與等開獎，唔當完成。
+            BOOL superParticipated = !superEnded &&
+                ([superLucky containsString:@"超级福袋已参与"] ||
+                 (self.joinTapCount > 0 && !joinPresent && !superSkippedEarly));
+            if (self.inRoomMode && normalParticipated && !self.luckySeen) {
+                self.luckySeen = YES;
+                DY778PatrolLog([NSString stringWithFormat:
+                    @"本房普通福袋已參與（%@），留低等開獎", lucky]);
+            }
+            if (self.inRoomMode && superParticipated && !self.superSeen) {
+                self.superSeen = YES;
+                DY778PatrolLog([NSString stringWithFormat:
+                    @"本房超級福袋已參與（%@），留低等開獎", superLucky]);
+            }
             // 筛选跳过即视为本房已见该福袋，避免首次观察已是跳过时
             // seenAny 为假、要等足停留秒数先走。
             if (normalSkipped) self.luckySeen = YES;
@@ -2470,16 +2524,52 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
                 DY778PatrolLog(@"本房暫未偵測到福袋/超級福袋，等10秒再查，仲冇就上拉下一間");
             }
             BOOL allDone = (!self.luckySeen || normalDone) && (!self.superSeen || superDone);
+            // 入房模式完成定義：已參與唔算完成，要等開獎/結束/跳過先算；
+            // 一邊已參與等開獎、另一邊未見/已結束都唔走。
+            BOOL normalDoneInRoom = normalEnded || normalSkipped;
+            BOOL superDoneInRoom = superEnded || superSkipped;
+            BOOL participatedWaiting = self.inRoomMode &&
+                ((self.luckySeen && normalParticipated) ||
+                 (self.superSeen && superParticipated));
+            BOOL allDoneInRoom = (!self.luckySeen || normalDoneInRoom) &&
+                (!self.superSeen || superDoneInRoom) && !participatedWaiting;
+            if (self.inRoomMode) allDone = allDoneInRoom;
             // 面板开着（一键参与按钮在屏）不返回，等任务达成/已参与；
-            // 180 秒上限兜底，避免面板不关时无限停留。
+            // 180 秒上限兜底，避免面板不关时无限停留。已參與等開獎唔受
+            // 180 秒上限（福袋可長達十幾分鐘），改 20 分鐘安全上限。
             BOOL joinExhausted = self.joinTapCount >= 3 &&
-                (now - self.lastJoinTapAt) >= 15;
-            // 任一边筛选跳过且已见的福袋都完成：面板开着也立即离开换下一间，
+                (now - self.lastJoinTapAt) >= 15 && !participatedWaiting;
+            double hardCap = participatedWaiting ? 1200 : MAX(stay, 180);
+            // 任一边筛选跳过且已见的福袋都完成：面板开着也离开换下一间，
             // 不等一键参与按钮消失（跳过时也不会再点它）。
             BOOL skippedLeave = seenAny && allDone && (normalSkipped || superSkipped);
             BOOL shouldLeave = skippedLeave ||
                 (((seenAny && allDone) || (!seenAny && elapsed >= stay)) &&
-                !joinPresent) || joinExhausted || elapsed >= MAX(stay, 180);
+                !joinPresent) || joinExhausted || elapsed >= hardCap;
+            // 入房模式每間最少停 10 秒先再查/上拉，唔受 switchInterval
+            // （切換間隔 2 秒）影響；轉場嗰 2 秒 roomSince 未到都計入。
+            if (self.inRoomMode && elapsed < 10) shouldLeave = NO;
+            if (self.inRoomMode && !shouldLeave) {
+                NSInteger remainNormal = DY778PatrolRemainingSeconds(lucky);
+                NSInteger remainSuper = DY778PatrolRemainingSeconds(superLucky);
+                NSInteger remain = MAX(remainNormal, remainSuper);
+                NSString *reason = elapsed < 10 ? @"未滿最少停留10秒" :
+                    participatedWaiting ? @"已參與，等開獎/福袋結束" :
+                    joinPresent ? @"一鍵參與面板開著，等參與" :
+                    !seenAny ? @"未偵測到福袋，等滿10秒再查" :
+                    @"有福袋未完成，等參與/結束";
+                if (![reason isEqual:self.roomStayReason] ||
+                    now - self.roomStayLoggedAt >= 15) {
+                    self.roomStayReason = reason;
+                    self.roomStayLoggedAt = now;
+                    DY778PatrolLog([NSString stringWithFormat:
+                        @"本房停留：%@；已停 %.0f 秒；福袋剩餘%@（普通：%@；超級：%@）",
+                        reason, MAX(elapsed, 0),
+                        remain >= 0 ? [NSString stringWithFormat:@"約 %ld 秒", (long)remain]
+                                    : @"未知",
+                        lucky ?: @"未知", superLucky ?: @"未知"]);
+                }
+            }
             if (shouldLeave) {
                 if (self.inRoomMode) {
                     // 入房巡邏：唔返列表，上拉刷下一間繼續偵測。
@@ -2498,6 +2588,8 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
                     self.lastJoinTapAt = 0;
                     self.roomNoLuckyLogged = NO;
                     self.roomExitMissTicks = 0;
+                    self.roomStayReason = nil;
+                    self.roomStayLoggedAt = 0;
                     // 畀 2 秒轉場，之後先開始計 10 秒偵測窗。
                     self.roomSince = now + 2;
                     self.stateSince = now;
