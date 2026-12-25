@@ -2,7 +2,8 @@
 #import "DY778SearchCapture.h"
 #import "DY778Core.h"
 
-// 只记录路径含 search/live/webcast 的请求；cookie/token/密码/session/
+// 1.1-11：去掉路径关键字过滤，开关开启时记录所有 NSURLSession/NSURLConnection
+// 请求，用于判断抖音搜索是否走系统网络栈。cookie/token/密码/session/
 // device id 等敏感字段一律打码，值截断。不记录请求头，不记录响应。
 
 static BOOL DY778CaptureSensitiveName(NSString *name) {
@@ -63,11 +64,23 @@ static NSString *DY778CaptureBody(NSData *body) {
     return @"<unparsed body>";
 }
 
+static void DY778CaptureAppend(NSString *line) {
+    if (!line.length) return;
+    NSUserDefaults *prefs = DY778Preferences();
+    @synchronized (prefs) {
+        id stored = [prefs objectForKey:@"searchCapture.log"];
+        NSMutableArray *log = [stored isKindOfClass:NSArray.class]
+            ? [stored mutableCopy] : [NSMutableArray new];
+        if ([log.lastObject isEqual:line]) return;
+        [log addObject:[line copy]];
+        while (log.count > 200) [log removeObjectAtIndex:0];
+        [prefs setObject:[log copy] forKey:@"searchCapture.log"];
+    }
+    NSLog(@"[DY778SearchCapture] %@", line);
+}
+
 static void DY778CaptureRecord(NSURLRequest *request) {
     if (!request.URL || !DY778Bool(@"searchCapture.enabled")) return;
-    NSString *path = request.URL.path.lowercaseString ?: @"";
-    if (![path containsString:@"search"] && ![path containsString:@"live"] &&
-        ![path containsString:@"webcast"]) return;
     NSURLComponents *components = [NSURLComponents componentsWithURL:request.URL
         resolvingAgainstBaseURL:NO];
     NSMutableString *line = [NSMutableString stringWithFormat:@"%@ %@%@",
@@ -76,17 +89,7 @@ static void DY778CaptureRecord(NSURLRequest *request) {
     if (query.length) [line appendFormat:@"?%@", query];
     NSString *body = DY778CaptureBody(request.HTTPBody);
     if (body.length) [line appendFormat:@" body:%@", body];
-    NSUserDefaults *prefs = DY778Preferences();
-    @synchronized (prefs) {
-        id stored = [prefs objectForKey:@"searchCapture.log"];
-        NSMutableArray *log = [stored isKindOfClass:NSArray.class]
-            ? [stored mutableCopy] : [NSMutableArray new];
-        if ([log.lastObject isEqual:line]) return;
-        [log addObject:[line copy]];
-        while (log.count > 100) [log removeObjectAtIndex:0];
-        [prefs setObject:[log copy] forKey:@"searchCapture.log"];
-    }
-    NSLog(@"[DY778SearchCapture] %@", line);
+    DY778CaptureAppend(line);
 }
 
 typedef void (*DY778CaptureResumeIMP)(id, SEL);
@@ -109,6 +112,53 @@ static NSURLSessionDataTask *DY778CaptureDataTask(id self, SEL _cmd,
         ? DY778CaptureOriginalDataTask(self, _cmd, request, completionHandler) : nil;
 }
 
+
+typedef NSURLSessionDataTask *(*DY778CaptureDataTaskURLIMP)(id, SEL, NSURL *, id);
+static DY778CaptureDataTaskURLIMP DY778CaptureOriginalDataTaskURL;
+static NSURLSessionDataTask *DY778CaptureDataTaskURL(id self, SEL _cmd,
+    NSURL *url, id completionHandler) {
+    @try {
+        if (url) DY778CaptureRecord([NSURLRequest requestWithURL:url]);
+    } @catch (__unused NSException *exception) {}
+    return DY778CaptureOriginalDataTaskURL
+        ? DY778CaptureOriginalDataTaskURL(self, _cmd, url, completionHandler) : nil;
+}
+
+typedef NSURLSessionUploadTask *(*DY778CaptureUploadIMP)(id, SEL, NSURLRequest *, NSData *, id);
+static DY778CaptureUploadIMP DY778CaptureOriginalUpload;
+static NSURLSessionUploadTask *DY778CaptureUpload(id self, SEL _cmd,
+    NSURLRequest *request, NSData *bodyData, id completionHandler) {
+    @try {
+        if (request && bodyData.length && !request.HTTPBody) {
+            NSMutableURLRequest *copy = [request mutableCopy];
+            copy.HTTPBody = bodyData;
+            DY778CaptureRecord(copy);
+        } else {
+            DY778CaptureRecord(request);
+        }
+    } @catch (__unused NSException *exception) {}
+    return DY778CaptureOriginalUpload
+        ? DY778CaptureOriginalUpload(self, _cmd, request, bodyData, completionHandler) : nil;
+}
+
+typedef void (*DY778CaptureConnAsyncIMP)(id, SEL, NSURLRequest *, NSOperationQueue *, id);
+static DY778CaptureConnAsyncIMP DY778CaptureOriginalConnAsync;
+static void DY778CaptureConnAsync(id self, SEL _cmd, NSURLRequest *request,
+    NSOperationQueue *queue, id completionHandler) {
+    @try { DY778CaptureRecord(request); } @catch (__unused NSException *exception) {}
+    if (DY778CaptureOriginalConnAsync)
+        DY778CaptureOriginalConnAsync(self, _cmd, request, queue, completionHandler);
+}
+
+typedef NSData *(*DY778CaptureConnSyncIMP)(id, SEL, NSURLRequest *, NSURLResponse **, NSError **);
+static DY778CaptureConnSyncIMP DY778CaptureOriginalConnSync;
+static NSData *DY778CaptureConnSync(id self, SEL _cmd, NSURLRequest *request,
+    NSURLResponse **response, NSError **error) {
+    @try { DY778CaptureRecord(request); } @catch (__unused NSException *exception) {}
+    return DY778CaptureOriginalConnSync
+        ? DY778CaptureOriginalConnSync(self, _cmd, request, response, error) : nil;
+}
+
 void DY778InstallSearchCaptureHooks(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -117,8 +167,30 @@ void DY778InstallSearchCaptureHooks(void) {
         BOOL dataTask = DY778Hook(NSURLSession.class,
             @selector(dataTaskWithRequest:completionHandler:),
             (IMP)DY778CaptureDataTask, (IMP *)&DY778CaptureOriginalDataTask);
+        BOOL dataTaskURL = DY778Hook(NSURLSession.class,
+            @selector(dataTaskWithURL:completionHandler:),
+            (IMP)DY778CaptureDataTaskURL, (IMP *)&DY778CaptureOriginalDataTaskURL);
+        BOOL upload = DY778Hook(NSURLSession.class,
+            @selector(uploadTaskWithRequest:fromData:completionHandler:),
+            (IMP)DY778CaptureUpload, (IMP *)&DY778CaptureOriginalUpload);
+        Class connMeta = object_getClass(NSURLConnection.class);
+        BOOL connAsync = DY778Hook(connMeta,
+            @selector(sendAsynchronousRequest:queue:completionHandler:),
+            (IMP)DY778CaptureConnAsync, (IMP *)&DY778CaptureOriginalConnAsync);
+        BOOL connSync = DY778Hook(connMeta,
+            @selector(sendSynchronousRequest:returningResponse:error:),
+            (IMP)DY778CaptureConnSync, (IMP *)&DY778CaptureOriginalConnSync);
         DY778RecordHook(@"searchCapture.resume", resume);
         DY778RecordHook(@"searchCapture.dataTask", dataTask);
+        DY778RecordHook(@"searchCapture.dataTaskURL", dataTaskURL);
+        DY778RecordHook(@"searchCapture.upload", upload);
+        DY778RecordHook(@"searchCapture.connAsync", connAsync);
+        DY778RecordHook(@"searchCapture.connSync", connSync);
+        // 安装标记：不受开关过滤，只写一次（dispatch_once），
+        // 令用户在记录页能确认 hook 是否装上。
+        DY778CaptureAppend([NSString stringWithFormat:
+            @"[hook installed resume=%d dataTask=%d dataTaskURL=%d upload=%d connAsync=%d connSync=%d]",
+            resume, dataTask, dataTaskURL, upload, connAsync, connSync]);
     });
 }
 
