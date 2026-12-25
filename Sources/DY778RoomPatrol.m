@@ -587,17 +587,20 @@ static BOOL DY778SystemTouchDispatch(UIView *card, UIWindow *window) {
         BOOL down = phase == 0;
         dispatch_block_t send = ^{
             @try {
+                // timestamp 必須係 mach_absolute_time（傳 0 會被系統
+                // 當過期事件丟棄）；hand/finger 用同一個時間戳。
+                uint64_t timestamp = mach_absolute_time();
                 // hand 父事件：transducerType=3（Hand）、index=99、
                 // identity=1、eventMask=3（Range|Touch）、buttonMask=0。
                 DY778IOHIDEventRef handEvent = createHand(
-                    kCFAllocatorDefault, mach_absolute_time(), 3, 99, 1,
+                    kCFAllocatorDefault, timestamp, 3, 99, 1,
                     3, 0, nx, ny, 0, 0, 0, down, down, 0);
                 if (!handEvent) {
                     DY778PatrolLog(@"系统触摸：创建 hand 父事件失败");
                     return;
                 }
                 DY778IOHIDEventRef fingerEvent = createFinger(
-                    kCFAllocatorDefault, mach_absolute_time(), 0, 2, 3,
+                    kCFAllocatorDefault, timestamp, 0, 2, 3,
                     nx, ny, 0, 0, 0, down, down, 0);
                 if (!fingerEvent) {
                     DY778PatrolLog(@"系统触摸：创建 finger 事件失败");
@@ -615,8 +618,10 @@ static BOOL DY778SystemTouchDispatch(UIView *card, UIWindow *window) {
                     app, enqueueSelector, handEvent);
                 CFRelease((CFTypeRef)handEvent);
                 ok = YES;
-                DY778PatrolLog(down ? @"系统触摸：began 父事件已发送"
-                                    : @"系统触摸：ended 父事件已发送");
+                DY778PatrolLog([NSString stringWithFormat:
+                    down ? @"系统触摸：began 父事件已发送 timestamp=%llu"
+                         : @"系统触摸：ended 父事件已发送 timestamp=%llu",
+                    (unsigned long long)timestamp]);
             } @catch (NSException *exception) {
                 DY778PatrolLog([NSString stringWithFormat:
                     @"系统触摸 exception=%@", exception.name]);
@@ -815,6 +820,64 @@ static void DY778UIDumpCollect(UIView *view, UIWindow *window, NSString *tag,
     for (UIView *sub in view.subviews ?: @[])
         DY778UIDumpCollect(sub, window, tag, regionTop, out, cap, budget,
             excludeA, excludeB);
+}
+
+// LynxTouchHandler/LynxView 方法列表：卡片手勢 targets=0、
+// 合成觸摸唔入房時，睇有冇可直接調用嘅 touch/tap/click 方法。
+// 沿繼承鏈收集（到 NSObject 為止），關鍵字方法排先，限 100 個。
+static NSArray<NSString *> *DY778UIDumpMethodLines(NSString *className) {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    @try {
+        Class cls = NSClassFromString(className);
+        if (!cls) {
+            [lines addObject:[NSString stringWithFormat:
+                @"[ui-methods] %@ class not found", className]];
+            return lines;
+        }
+        NSMutableArray<NSString *> *keyword = [NSMutableArray array];
+        NSMutableArray<NSString *> *other = [NSMutableArray array];
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+        for (Class cur = cls; cur && cur != NSObject.class;
+             cur = class_getSuperclass(cur)) {
+            unsigned int count = 0;
+            Method *methods = class_copyMethodList(cur, &count);
+            for (unsigned int i = 0; i < count; i++) {
+                NSString *name = NSStringFromSelector(
+                    method_getName(methods[i]));
+                if (!name.length || [seen containsObject:name]) continue;
+                [seen addObject:name];
+                NSString *lower = name.lowercaseString;
+                BOOL hit = [lower containsString:@"touch"] ||
+                    [lower containsString:@"tap"] ||
+                    [lower containsString:@"click"] ||
+                    [lower containsString:@"event"];
+                [(hit ? keyword : other) addObject:name];
+            }
+            if (methods) free(methods);
+        }
+        NSMutableArray<NSString *> *all = [NSMutableArray array];
+        [all addObjectsFromArray:keyword];
+        [all addObjectsFromArray:other];
+        NSUInteger total = all.count;
+        if (all.count > 100)
+            [all removeObjectsInRange:NSMakeRange(100, all.count - 100)];
+        [lines addObject:[NSString stringWithFormat:
+            @"[ui-methods] %@ total=%lu keyword=%lu shown=%lu",
+            className, (unsigned long)total,
+            (unsigned long)keyword.count, (unsigned long)all.count]];
+        for (NSUInteger i = 0; i < all.count; i += 25) {
+            NSUInteger len = MIN((NSUInteger)25, all.count - i);
+            [lines addObject:[NSString stringWithFormat:
+                @"[ui-methods] %@ %lu-%lu: %@", className,
+                (unsigned long)(i + 1), (unsigned long)(i + len),
+                [[all subarrayWithRange:NSMakeRange(i, len)]
+                    componentsJoinedByString:@","]]];
+        }
+    } @catch (NSException *exception) {
+        [lines addObject:[NSString stringWithFormat:
+            @"[ui-methods] %@ error=%@", className, exception.name]];
+    }
+    return lines;
 }
 static void DY778UIDumpWrite(NSArray<NSString *> *lines) {
     // 背景寫入 searchCapture.log（上限 200 條，同抓包記錄共用複製頁）。
@@ -1250,6 +1313,9 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
             @"[ui] syntheticTouch privateAPI setWindow=%d setPhase=%d setLocation=%d touchesEvent=%d addTouch=%d pastPrivateFailLogs=%ld",
             hasWindow, hasPhase, hasLocation, hasEvent, hasAddTouch,
             (long)privateFails]];
+        [lines addObjectsFromArray:
+            DY778UIDumpMethodLines(@"LynxTouchHandler")];
+        [lines addObjectsFromArray:DY778UIDumpMethodLines(@"LynxView")];
         NSInteger budget = 8000;
         NSMutableArray<NSString *> *topLines = [NSMutableArray array];
         DY778UIDumpCollect(window, window, @"top", YES, topLines, 80, &budget,
