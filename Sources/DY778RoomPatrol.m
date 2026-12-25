@@ -580,12 +580,29 @@ static BOOL DY778LynxTouchDispatch(UIView *card, UIWindow *window) {
     } else {
         DY778PatrolLog(@"Lynx触摸派发：_setLocationInWindow 不存在，坐标可能为零");
     }
+    // 1.1-35：手動監聽證實真 touch.view 係 hitTest 座標嗰個 UIView
+    // （唔係 LynxView），timestamp 係 systemUptime 秒。照抄：view 用
+    // window hitTest 結果（撳中巡房浮動掣就退返 LynxView），
+    // timestamp 用 NSProcessInfo.systemUptime。
+    UIView *hitView = nil;
+    @try { hitView = [window hitTest:point withEvent:nil]; }
+    @catch (__unused NSException *exception) {}
+    if (!hitView ||
+        [(hitView.accessibilityLabel ?: @"") containsString:@"巡房"])
+        hitView = lynxView;
+    NSTimeInterval beganUptime = NSProcessInfo.processInfo.systemUptime;
+    DY778PatrolLog([NSString stringWithFormat:
+        @"Lynx触摸派发：hitTest view=%@ frame=%.0f,%.0f,%.0f,%.0f "
+        @"beganUptime=%.3f（真 touch view=UIView ts=systemUptime秒）",
+        NSStringFromClass(hitView.class), hitView.frame.origin.x,
+        hitView.frame.origin.y, hitView.frame.size.width,
+        hitView.frame.size.height, beganUptime]);
     // KVC 設 view/window/phase/timestamp/tapCount，逐個 @try，失敗只記 log。
     NSArray<NSArray *> *touchValues = @[
-        @[@"view", lynxView],
+        @[@"view", hitView],
         @[@"window", window],
         @[@"phase", @(UITouchPhaseBegan)],
-        @[@"timestamp", @(CACurrentMediaTime())],
+        @[@"timestamp", @(beganUptime)],
         @[@"tapCount", @(1)],
     ];
     for (NSArray *pair in touchValues) {
@@ -601,7 +618,7 @@ static BOOL DY778LynxTouchDispatch(UIView *card, UIWindow *window) {
     // setView:/setWindow:，再 log locationInView 驗證座標。
     if (!touch.view || !touch.window) {
         NSArray<NSArray *> *setters = @[
-            @[@"_setView:", lynxView], @[@"setView:", lynxView],
+            @[@"_setView:", hitView], @[@"setView:", hitView],
             @[@"_setWindow:", window], @[@"setWindow:", window],
         ];
         for (NSArray *pair in setters) {
@@ -624,11 +641,12 @@ static BOOL DY778LynxTouchDispatch(UIView *card, UIWindow *window) {
     DY778PatrolLog([NSString stringWithFormat:
         @"Lynx触摸派发：touch.view=%@ touch.window=%@ "
         @"locationInLynx=%.0f,%.0f locationInWindow=%.0f,%.0f "
-        @"locationInNil=%.0f,%.0f phase=%ld tapCount=%lu",
+        @"locationInNil=%.0f,%.0f phase=%ld tapCount=%lu ts=%.3f",
         touch.view ? NSStringFromClass(touch.view.class) : @"nil",
         touch.window ? NSStringFromClass(touch.window.class) : @"nil",
         inLynx.x, inLynx.y, inWindow.x, inWindow.y, inNil.x, inNil.y,
-        (long)touch.phase, (unsigned long)touch.tapCount]);
+        (long)touch.phase, (unsigned long)touch.tapCount,
+        touch.timestamp]);
     id event = nil;
     @try {
         event = [[UIApplication sharedApplication] valueForKey:@"_touchesEvent"];
@@ -640,7 +658,7 @@ static BOOL DY778LynxTouchDispatch(UIView *card, UIWindow *window) {
         @"Lynx触摸派发：event=%@",
         event ? NSStringFromClass([event class]) : @"nil"]);
     NSSet<UITouch *> *touchSet = [NSSet setWithObject:touch];
-    BOOL dispatched = NO;
+    __block BOOL dispatched = NO;
     if (handler) {
         // 1.1-32：方法 dump 證實 LynxTouchHandler 有
         // touchesBeganInner/touchesEndedInner 同 sendClickEvent:。
@@ -675,74 +693,93 @@ static BOOL DY778LynxTouchDispatch(UIView *card, UIWindow *window) {
                 hasBeganInner ? @"touchesBeganInner" : @"touchesBegan",
                 exception.name]);
         }
-        @try { [touch setValue:@(UITouchPhaseEnded) forKey:@"phase"]; }
-        @catch (__unused NSException *exception) {}
-        DY778PatrolLog([NSString stringWithFormat:
-            @"Lynx触摸派发：派发 handler %@",
-            hasEndedInner ? @"touchesEndedInner" : @"touchesEnded"]);
-        @try {
-            if (hasEndedInner)
-                ((void (*)(id, SEL, NSSet *, id))objc_msgSend)(
-                    handler, endedInner, touchSet, event);
-            else
-                [(id)handler touchesEnded:touchSet withEvent:event];
-            dispatched = YES;
-            DY778PatrolLog([NSString stringWithFormat:
-                @"Lynx触摸派发：handler %@ 成功",
-                hasEndedInner ? @"touchesEndedInner" : @"touchesEnded"]);
-        } @catch (NSException *exception) {
-            DY778PatrolLog([NSString stringWithFormat:
-                @"Lynx触摸派发：handler %@ exception=%@",
-                hasEndedInner ? @"touchesEndedInner" : @"touchesEnded",
-                exception.name]);
-        }
-        if (hasSendClick) {
-            DY778PatrolLog(@"Lynx触摸派发：派发 handler sendClickEvent:");
+        // 1.1-35：真 touch began/ended 相隔約0.054秒，同步即刻
+        // ended 可能被 Lynx 當無效點擊。延遲 0.06 秒先派發
+        // ended+sendClick，照抄手動時序。
+        DY778PatrolLog(@"Lynx触摸派发：began 已派发，0.06秒后派发 ended+sendClick");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.06 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            // 真 touch ended ts = began + 約0.054秒，更新 timestamp。
             @try {
-                ((void (*)(id, SEL, id))objc_msgSend)(
-                    handler, sendClick, touch);
+                [touch setValue:@(NSProcessInfo.processInfo.systemUptime)
+                         forKey:@"timestamp"];
+                [touch setValue:@(UITouchPhaseEnded) forKey:@"phase"];
+            }
+            @catch (__unused NSException *exception) {}
+            DY778PatrolLog([NSString stringWithFormat:
+                @"Lynx触摸派发：派发 handler %@",
+                hasEndedInner ? @"touchesEndedInner" : @"touchesEnded"]);
+            @try {
+                if (hasEndedInner)
+                    ((void (*)(id, SEL, NSSet *, id))objc_msgSend)(
+                        handler, endedInner, touchSet, event);
+                else
+                    [(id)handler touchesEnded:touchSet withEvent:event];
                 dispatched = YES;
-                DY778PatrolLog(@"Lynx触摸派发：handler sendClickEvent: 成功");
+                DY778PatrolLog([NSString stringWithFormat:
+                    @"Lynx触摸派发：handler %@ 成功",
+                    hasEndedInner ? @"touchesEndedInner" : @"touchesEnded"]);
             } @catch (NSException *exception) {
                 DY778PatrolLog([NSString stringWithFormat:
-                    @"Lynx触摸派发：handler sendClickEvent: exception=%@",
+                    @"Lynx触摸派发：handler %@ exception=%@",
+                    hasEndedInner ? @"touchesEndedInner" : @"touchesEnded",
                     exception.name]);
             }
-        } else {
-            DY778PatrolLog(@"Lynx触摸派发：handler 无 sendClickEvent:，跳过");
-        }
+            if (hasSendClick) {
+                DY778PatrolLog(@"Lynx触摸派发：派发 handler sendClickEvent:");
+                @try {
+                    ((void (*)(id, SEL, id))objc_msgSend)(
+                        handler, sendClick, touch);
+                    dispatched = YES;
+                    DY778PatrolLog(@"Lynx触摸派发：handler sendClickEvent: 成功");
+                } @catch (NSException *exception) {
+                    DY778PatrolLog([NSString stringWithFormat:
+                        @"Lynx触摸派发：handler sendClickEvent: exception=%@",
+                        exception.name]);
+                }
+            } else {
+                DY778PatrolLog(@"Lynx触摸派发：handler 无 sendClickEvent:，跳过");
+            }
+        });
     } else {
         DY778PatrolLog(@"Lynx触摸派发：未找到 LynxTouchHandler，只派发 LynxView");
     }
-    // 同時派發畀 LynxView 本身（phase 重設返 Began 先）。
-    @try { [touch setValue:@(UITouchPhaseBegan) forKey:@"phase"]; }
-    @catch (__unused NSException *exception) {}
-    DY778PatrolLog([NSString stringWithFormat:
-        @"Lynx触摸派发：派发 %@ touchesBegan",
-        NSStringFromClass(lynxView.class)]);
-    @try {
-        [(id)lynxView touchesBegan:touchSet withEvent:event];
-        dispatched = YES;
-        DY778PatrolLog(@"Lynx触摸派发：LynxView touchesBegan 成功");
-    } @catch (NSException *exception) {
+    // LynxView 本身派發延遲到 handler 時序完成之後（0.12秒），
+    // 免得打亂 began/ended 間隔。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.12 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        // 同時派發畀 LynxView 本身（phase 重設返 Began 先）。
+        @try { [touch setValue:@(UITouchPhaseBegan) forKey:@"phase"]; }
+        @catch (__unused NSException *exception) {}
         DY778PatrolLog([NSString stringWithFormat:
-            @"Lynx触摸派发：LynxView touchesBegan exception=%@",
-            exception.name]);
-    }
-    @try { [touch setValue:@(UITouchPhaseEnded) forKey:@"phase"]; }
-    @catch (__unused NSException *exception) {}
-    DY778PatrolLog([NSString stringWithFormat:
-        @"Lynx触摸派发：派发 %@ touchesEnded",
-        NSStringFromClass(lynxView.class)]);
-    @try {
-        [(id)lynxView touchesEnded:touchSet withEvent:event];
-        dispatched = YES;
-        DY778PatrolLog(@"Lynx触摸派发：LynxView touchesEnded 成功");
-    } @catch (NSException *exception) {
+            @"Lynx触摸派发：派发 %@ touchesBegan",
+            NSStringFromClass(lynxView.class)]);
+        @try {
+            [(id)lynxView touchesBegan:touchSet withEvent:event];
+            dispatched = YES;
+            DY778PatrolLog(@"Lynx触摸派发：LynxView touchesBegan 成功");
+        } @catch (NSException *exception) {
+            DY778PatrolLog([NSString stringWithFormat:
+                @"Lynx触摸派发：LynxView touchesBegan exception=%@",
+                exception.name]);
+        }
+        @try { [touch setValue:@(UITouchPhaseEnded) forKey:@"phase"]; }
+        @catch (__unused NSException *exception) {}
         DY778PatrolLog([NSString stringWithFormat:
-            @"Lynx触摸派发：LynxView touchesEnded exception=%@",
-            exception.name]);
-    }
+            @"Lynx触摸派发：派发 %@ touchesEnded",
+            NSStringFromClass(lynxView.class)]);
+        @try {
+            [(id)lynxView touchesEnded:touchSet withEvent:event];
+            dispatched = YES;
+            DY778PatrolLog(@"Lynx触摸派发：LynxView touchesEnded 成功");
+        } @catch (NSException *exception) {
+            DY778PatrolLog([NSString stringWithFormat:
+                @"Lynx触摸派发：LynxView touchesEnded exception=%@",
+                exception.name]);
+        }
+    });
     return dispatched;
 }
 
