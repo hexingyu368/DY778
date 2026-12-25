@@ -23,6 +23,12 @@ typedef NS_ENUM(NSInteger, DY778PatrolState) {
 @property(nonatomic) BOOL superSeen;
 @property(nonatomic) NSInteger roomsVisited;
 @property(nonatomic) NSInteger scrollRounds;
+@property(nonatomic) NSInteger joinTapCount;
+@property(nonatomic) NSTimeInterval lastJoinTapAt;
+@property(nonatomic) NSInteger standaloneJoinTapCount;
+@property(nonatomic) NSTimeInterval lastStandaloneJoinTapAt;
+@property(nonatomic) NSInteger standaloneJoinAbsentTicks;
+@property(nonatomic, strong) NSTimer *joinTimer;
 @property(nonatomic, copy) NSString *statusText;
 + (instancetype)shared;
 @end
@@ -123,6 +129,94 @@ static BOOL DY778FindBackButton(UIView *view, UIButton **out, CGFloat maxY) {
     }
     for (UIView *sub in view.subviews)
         if (DY778FindBackButton(sub, out, maxY)) return YES;
+    return NO;
+}
+
+
+// 一键参与 UI 兜底：超级福袋面板底部「一键发表评论」等按钮，
+// 原生自动发送失败时直接模拟点击。只认白名单文案，含付费字样一律不点。
+static NSString *DY778JoinNormalizedText(NSString *text) {
+    if (![text isKindOfClass:NSString.class]) return @"";
+    return [[text componentsSeparatedByCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet] componentsJoinedByString:@""];
+}
+
+static BOOL DY778JoinTextMatches(NSString *text) {
+    NSString *normalized = DY778JoinNormalizedText(text);
+    if (!normalized.length) return NO;
+    for (NSString *bad in @[@"购买", @"下单", @"支付", @"充值", @"钻石"])
+        if ([normalized containsString:bad]) return NO;
+    for (NSString *good in @[@"一键发表评论", @"一键参与", @"立即参与"])
+        if ([normalized containsString:good]) return YES;
+    return NO;
+}
+
+static BOOL DY778ViewVisibleOnScreen(UIView *view, UIWindow *window) {
+    if (!view.window || view.hidden || view.alpha <= 0.05) return NO;
+    for (UIView *ancestor = view.superview; ancestor; ancestor = ancestor.superview)
+        if (ancestor.hidden || ancestor.alpha <= 0.05) return NO;
+    CGRect frame = [view convertRect:view.bounds toView:window];
+    return frame.size.width > 20 && frame.size.height > 10 &&
+        CGRectIntersectsRect(frame, window.bounds);
+}
+
+// 在子树里找文案命中且可点击的元素：UIButton/UIControl 本身，
+// 或带点按手势的容器（文案可能在子 UILabel/accessibilityLabel 上）。
+static void DY778FindJoinCandidates(UIView *view, UIWindow *window,
+                                    NSMutableArray<UIView *> *out, NSInteger *budget) {
+    if (*budget <= 0 || out.count >= 4) return;
+    (*budget)--;
+    if (view.hidden || view.alpha <= 0.05) return;
+    BOOL matched = DY778JoinTextMatches(view.accessibilityLabel);
+    if (!matched && [view isKindOfClass:UIButton.class]) {
+        UIButton *button = (UIButton *)view;
+        matched = DY778JoinTextMatches([button titleForState:UIControlStateNormal]) ||
+            DY778JoinTextMatches(button.titleLabel.text);
+    }
+    if (!matched && [view isKindOfClass:UILabel.class])
+        matched = DY778JoinTextMatches([(UILabel *)view text]);
+    if (matched) {
+        // 向上找最近的可点击祖先（control 或带 tap 手势），找不到就用自己。
+        UIView *target = view;
+        for (UIView *ancestor = view; ancestor && ancestor != window;
+             ancestor = ancestor.superview) {
+            BOOL tappable = [ancestor isKindOfClass:UIControl.class];
+            if (!tappable)
+                for (UIGestureRecognizer *gesture in ancestor.gestureRecognizers)
+                    if ([gesture isKindOfClass:UITapGestureRecognizer.class] && gesture.enabled)
+                        tappable = YES;
+            if (tappable) { target = ancestor; break; }
+        }
+        BOOL enabled = ![target isKindOfClass:UIControl.class] ||
+            [(UIControl *)target isEnabled];
+        if (enabled && DY778ViewVisibleOnScreen(target, window) &&
+            ![out containsObject:target])
+            [out addObject:target];
+        return; // 命中子树不再深入，避免重复候选
+    }
+    for (UIView *sub in view.subviews)
+        DY778FindJoinCandidates(sub, window, out, budget);
+}
+
+static BOOL DY778TapJoinTarget(UIView *target) {
+    @try {
+        if ([target isKindOfClass:UIControl.class]) {
+            [(UIControl *)target sendActionsForControlEvents:UIControlEventTouchUpInside];
+            return YES;
+        }
+        for (UIGestureRecognizer *gesture in target.gestureRecognizers) {
+            if (![gesture isKindOfClass:UITapGestureRecognizer.class] || !gesture.enabled)
+                continue;
+            for (id pair in [gesture valueForKey:@"targets"] ?: @[]) {
+                SEL action = NSSelectorFromString([pair valueForKey:@"action"] ?: @"");
+                id object = [pair valueForKey:@"target"];
+                if (action && [object respondsToSelector:action]) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(object, action, gesture);
+                    return YES;
+                }
+            }
+        }
+    } @catch (__unused NSException *exception) { return NO; }
     return NO;
 }
 
@@ -258,6 +352,58 @@ static BOOL DY778FindBackButton(UIView *view, UIButton **out, CGFloat maxY) {
         return [(UITableView *)self.listView visibleCells];
     return @[];
 }
+
+// 扫描并按限额点击一键参与按钮。present 回报面板按钮是否在屏
+// （巡房据此不返回）；count/lastTap 由调用方持有（每房/每段独立限额）。
+- (BOOL)scanJoinButtonWithCount:(NSInteger *)count lastTap:(NSTimeInterval *)lastTap
+                        present:(BOOL *)present {
+    if (present) *present = NO;
+    UIWindow *window = DY778ActiveWindow();
+    if (!window) return NO;
+    NSMutableArray<UIView *> *candidates = [NSMutableArray array];
+    NSInteger budget = 6000;
+    DY778FindJoinCandidates(window, window, candidates, &budget);
+    // 排除巡房浮动按钮自身（文案本就不命中，双保险）。
+    if (self.button) [candidates removeObject:self.button];
+    if (!candidates.count) return NO;
+    if (present) *present = YES;
+    NSTimeInterval now = CACurrentMediaTime();
+    if (*count >= 3 || now - *lastTap < 3) return NO;
+    for (UIView *target in candidates) {
+        if (DY778TapJoinTarget(target)) {
+            (*count)++;
+            *lastTap = now;
+            DY778LuckyFilterLog([NSString stringWithFormat:
+                @"[一键参与] 已点击一键参与按钮（第 %ld/3 次，%@）",
+                (long)*count, NSStringFromClass(target.class)]);
+            return YES;
+        }
+    }
+    DY778LuckyFilterLog(@"[一键参与] 找到一键参与按钮但点击失败");
+    return NO;
+}
+// 非巡房时：超级福袋助手开启就每秒兜底扫描。按钮消失满 5 秒重置限额，
+// 近似「每间房最多 3 次」。
+- (void)standaloneJoinTick {
+    @try {
+        if (self.state != DY778PatrolIdle) return; // 巡房 tick 已处理
+        if (!DY778Bool(@"superLucky.enabled")) return;
+        UIViewController *top = DY778TopController();
+        if (top && [NSStringFromClass(top.class) hasPrefix:@"DY778"]) return;
+        BOOL present = NO;
+        NSInteger count = self.standaloneJoinTapCount;
+        NSTimeInterval lastTap = self.lastStandaloneJoinTapAt;
+        [self scanJoinButtonWithCount:&count lastTap:&lastTap present:&present];
+        self.standaloneJoinTapCount = count;
+        self.lastStandaloneJoinTapAt = lastTap;
+        if (present) {
+            self.standaloneJoinAbsentTicks = 0;
+        } else if (++self.standaloneJoinAbsentTicks >= 5) {
+            self.standaloneJoinTapCount = 0;
+            self.standaloneJoinAbsentTicks = 0;
+        }
+    } @catch (__unused NSException *exception) {}
+}
 - (void)tick {
     @try { [self tickInner]; }
     @catch (NSException *exception) {
@@ -278,6 +424,8 @@ static BOOL DY778FindBackButton(UIView *view, UIButton **out, CGFloat maxY) {
                 self.roomsVisited++;
                 self.luckySeen = NO;
                 self.superSeen = NO;
+                self.joinTapCount = 0;
+                self.lastJoinTapAt = 0;
                 DY778PatrolLog([NSString stringWithFormat:@"进入第 %ld 间：%@",
                     (long)self.roomsVisited, [identity substringToIndex:MIN(identity.length, 40)]]);
                 if (!DY778TapCell(self.listView, cell)) {
@@ -303,10 +451,17 @@ static BOOL DY778FindBackButton(UIView *view, UIButton **out, CGFloat maxY) {
             if (now - self.stateSince >= 2.5) { self.state = DY778PatrolPick; self.stateSince = now; }
             return;
         case DY778PatrolEntering: {
+            BOOL joinPresent = NO;
+            NSInteger joinCount = self.joinTapCount;
+            NSTimeInterval joinLast = self.lastJoinTapAt;
+            [self scanJoinButtonWithCount:&joinCount lastTap:&joinLast present:&joinPresent];
+            self.joinTapCount = joinCount;
+            self.lastJoinTapAt = joinLast;
+            if (joinPresent) self.superSeen = YES;
             UIViewController *top = DY778TopController();
             NSString *lucky = DY778LuckyStatusSummary();
             NSString *superLucky = DY778SuperLuckyStatusSummary();
-            BOOL inRoom = (top && top != self.listController) ||
+            BOOL inRoom = joinPresent || (top && top != self.listController) ||
                 (lucky.length && ![lucky isEqual:@"等待进入直播间"] && ![lucky isEqual:@"未开启"]) ||
                 (superLucky.length && ![superLucky isEqual:@"等待超级福袋活动"] && ![superLucky isEqual:@"未开启"]);
             if (inRoom) {
@@ -323,6 +478,16 @@ static BOOL DY778FindBackButton(UIView *view, UIButton **out, CGFloat maxY) {
             return;
         }
         case DY778PatrolInRoom: {
+            BOOL joinPresent = NO;
+            NSInteger joinCount = self.joinTapCount;
+            NSTimeInterval joinLast = self.lastJoinTapAt;
+            [self scanJoinButtonWithCount:&joinCount lastTap:&joinLast present:&joinPresent];
+            self.joinTapCount = joinCount;
+            self.lastJoinTapAt = joinLast;
+            if (joinPresent && !self.superSeen) {
+                self.superSeen = YES;
+                DY778PatrolLog(@"本房有一键参与按钮（超级福袋面板），停留等待参与");
+            }
             NSString *lucky = DY778LuckyStatusSummary();
             NSString *superLucky = DY778SuperLuckyStatusSummary();
             BOOL hasLucky = [lucky containsString:@"发现福袋"] || [lucky containsString:@"准备参与"] ||
@@ -334,7 +499,9 @@ static BOOL DY778FindBackButton(UIView *view, UIButton **out, CGFloat maxY) {
             BOOL hasSuper = [superLucky containsString:@"发现超级福袋"];
             BOOL superDone = [superLucky containsString:@"超级福袋已参与"] ||
                 [superLucky containsString:@"超级福袋已结束"] ||
-                [superLucky containsString:@"超级福袋已跳过"];
+                [superLucky containsString:@"超级福袋已跳过"] ||
+                // 已点一键参与且按钮消失：任务达成/面板关闭，视为完成。
+                (self.joinTapCount > 0 && !joinPresent);
             if (hasLucky && !self.luckySeen) {
                 self.luckySeen = YES;
                 DY778PatrolLog([NSString stringWithFormat:@"本房有普通福袋（%@），延长停留", lucky]);
@@ -350,8 +517,12 @@ static BOOL DY778FindBackButton(UIView *view, UIButton **out, CGFloat maxY) {
             NSTimeInterval elapsed = now - self.roomSince;
             BOOL seenAny = self.luckySeen || self.superSeen;
             BOOL allDone = (!self.luckySeen || normalDone) && (!self.superSeen || superDone);
-            BOOL shouldLeave = (seenAny && allDone) || (!seenAny && elapsed >= stay) ||
-                (seenAny && elapsed >= MAX(stay, 180));
+            // 面板开着（一键参与按钮在屏）不返回，等任务达成/已参与；
+            // 180 秒上限兜底，避免面板不关时无限停留。
+            BOOL joinExhausted = self.joinTapCount >= 3 &&
+                (now - self.lastJoinTapAt) >= 15;
+            BOOL shouldLeave = (((seenAny && allDone) || (!seenAny && elapsed >= stay)) &&
+                !joinPresent) || joinExhausted || elapsed >= MAX(stay, 180);
             if (shouldLeave) {
                 DY778PatrolLog([NSString stringWithFormat:@"离开本房（普通：%@；超级：%@）",
                     lucky ?: @"未知", superLucky ?: @"未知"]);
@@ -415,6 +586,9 @@ void DY778InstallRoomPatrol(void) {
             else [[DY778RoomPatrol shared] hideButton];
         }];
         if (DY778Bool(@"luckyFilter.searchEnabled")) [[DY778RoomPatrol shared] showButton];
+        DY778RoomPatrol *patrol = [DY778RoomPatrol shared];
+        patrol.joinTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 target:patrol
+            selector:@selector(standaloneJoinTick) userInfo:nil repeats:YES];
     });
 }
 
