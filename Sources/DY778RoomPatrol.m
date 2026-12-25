@@ -311,34 +311,45 @@ static BOOL DY778AccessibilityTap(UIView *view, NSString *what) {
     } @catch (__unused NSException *exception) {}
     return NO;
 }
-// 方法優先逐層試：手勢 → accessibility → control。
-static BOOL DY778ClickChain(UIView *view, UIWindow *window,
-                            NSString *what, NSInteger maxLevels) {
+// method: -1 全部（手勢→accessibility→control）；0 手勢；1 accessibility；
+// 2 sendActions。指定方法時唔會被前一種「假成功」截住，畀重試逐種試。
+static BOOL DY778ClickChainMethod(UIView *view, UIWindow *window,
+                                  NSString *what, NSInteger maxLevels,
+                                  NSInteger method) {
     if (!view || ![NSThread isMainThread]) return NO;
     NSMutableArray<UIView *> *levels = [NSMutableArray array];
     for (UIView *ancestor = view; ancestor && ancestor != window &&
          (NSInteger)levels.count < maxLevels; ancestor = ancestor.superview)
         [levels addObject:ancestor];
-    for (UIView *level in levels)
-        if (DY778FireGesturesOnView(level, what)) return YES;
-    for (UIView *level in levels)
-        if (DY778AccessibilityTap(level, what)) return YES;
-    for (UIView *level in levels) {
-        if ([level isKindOfClass:UIControl.class] &&
-            [(UIControl *)level isEnabled]) {
-            [(UIControl *)level
-                sendActionsForControlEvents:UIControlEventTouchUpInside];
-            DY778PatrolLog([NSString stringWithFormat:
-                @"點擊成功[sendActions] %@（%@）", what,
-                NSStringFromClass(level.class)]);
-            return YES;
+    if (method < 0 || method == 0)
+        for (UIView *level in levels)
+            if (DY778FireGesturesOnView(level, what)) return YES;
+    if (method < 0 || method == 1)
+        for (UIView *level in levels)
+            if (DY778AccessibilityTap(level, what)) return YES;
+    if (method < 0 || method == 2)
+        for (UIView *level in levels) {
+            if ([level isKindOfClass:UIControl.class] &&
+                [(UIControl *)level isEnabled]) {
+                [(UIControl *)level
+                    sendActionsForControlEvents:UIControlEventTouchUpInside];
+                DY778PatrolLog([NSString stringWithFormat:
+                    @"點擊成功[sendActions] %@（%@）", what,
+                    NSStringFromClass(level.class)]);
+                return YES;
+            }
         }
+    if (method < 0) {
+        DY778LastTapFailReason = @"手勢/accessibility/control 全部失敗";
+        DY778PatrolLog([NSString stringWithFormat:
+            @"點擊失敗[全部] %@（%@ 向上 %ld 層）", what,
+            NSStringFromClass(view.class), (long)maxLevels]);
     }
-    DY778LastTapFailReason = @"手勢/accessibility/control 全部失敗";
-    DY778PatrolLog([NSString stringWithFormat:
-        @"點擊失敗[全部] %@（%@ 向上 %ld 層）", what,
-        NSStringFromClass(view.class), (long)maxLevels]);
     return NO;
+}
+static BOOL DY778ClickChain(UIView *view, UIWindow *window,
+                            NSString *what, NSInteger maxLevels) {
+    return DY778ClickChainMethod(view, window, what, maxLevels, -1);
 }
 static BOOL DY778TapJoinTarget(UIView *target) {
     DY778LastTapFailReason = nil;
@@ -661,6 +672,18 @@ static UIView *DY778FindLiveTabButton(UIWindow *window, UIView *exclude) {
     }
     return out.firstObject;
 }
+// 直播分頁係咪已選中：label 含「已选中」（真機「已选中, 直播, 按钮」）
+// 或 accessibilityTraits 有 Selected。綜合頁都有直播卡，唔可以靠列表判斷。
+static BOOL DY778LiveTabSelected(UIWindow *window, UIView *exclude) {
+    UIView *tab = DY778FindLiveTabButton(window, exclude);
+    if (!tab) return NO;
+    if ((tab.accessibilityTraits & UIAccessibilityTraitSelected) != 0)
+        return YES;
+    for (NSString *text in DY778PatrolTextsOf(tab))
+        if ([text containsString:@"已选中"] ||
+            [text containsString:@"已選中"]) return YES;
+    return NO;
+}
 // 退出直播：IESLiveLayoutPlaceholderView label=退出直播（398,52,42,36）。
 static UIView *DY778FindExitLiveButton(UIWindow *window, UIView *exclude) {
     NSMutableArray<UIView *> *out = [NSMutableArray array];
@@ -938,8 +961,10 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
     UIScrollView *list = DY778LargestList(window);
     // 已喺直播列表頁：搜索框已有巡房搜索詞且有列表，跳過搜索直接巡房。
     UIView *field = DY778FindSearchField(window);
-    BOOL alreadyList = list && field &&
-        [DY778SearchFieldText(field) containsString:keyword] && keyword.length;
+    // 綜合頁都有搜索詞+列表，必須直播分頁已選中先算已喺直播列表。
+    BOOL alreadyList = list && field && keyword.length &&
+        [DY778SearchFieldText(field) containsString:keyword] &&
+        DY778LiveTabSelected(window, self.button);
     [self.timer invalidate];
     self.timer = [NSTimer scheduledTimerWithTimeInterval:1.0 target:self
         selector:@selector(tick) userInfo:nil repeats:YES];
@@ -1066,31 +1091,61 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
             return;
         }
         case DY778PatrolSearchLiveTab: {
-            if (!self.liveTabTapped) {
-                UIView *tab = DY778FindLiveTabButton(window, self.button) ?:
-                    DY778FindLiveTab(window, self.button);
-                if (tab) {
-                    BOOL tapped = DY778FireTapGesturesUpwards(tab, window,
-                        @"直播分页", 4) || DY778TapJoinTarget(tab);
-                    if (tapped) {
-                        self.liveTabTapped = YES;
-                        self.stateSince = now;
-                        DY778PatrolLog(@"已点直播分页");
+            // 先驗證直播分頁真係選中，先等列表；綜合頁列表唔算數。
+            if (DY778LiveTabSelected(window, self.button)) {
+                if (!self.liveTabTapped) {
+                    self.liveTabTapped = YES;
+                    self.stateSince = now;
+                    DY778PatrolLog(@"直播分页已选中，等直播列表加载");
+                }
+                UIScrollView *list = DY778LargestList(window);
+                if (list) {
+                    self.listView = list;
+                    if (DY778FindLynxLiveCards(window, self.button).count ||
+                        self.visibleCells.count) {
+                        [self beginPatrolWithList:list];
                         return;
                     }
-                    if (timedOut) [self failSearchStep:@"点击直播分页"];
-                    return;
                 }
+                if (now - self.stateSince >= 9)
+                    [self failSearchStep:@"等直播列表加载"];
+                return;
+            }
+            // 未選中：隔 2 秒重試，最多 5 次，逐種方法試避免假成功截住。
+            if (self.searchAttempts > 0 &&
+                now - self.lastSearchTapAt < 2) return;
+            if (self.searchAttempts >= 5) {
+                [self failSearchStep:@"点击直播分页（5 次未选中）"];
+                return;
+            }
+            UIView *tab = DY778FindLiveTabButton(window, self.button) ?:
+                DY778FindLiveTab(window, self.button);
+            if (!tab) {
+                DY778PatrolLog(@"找不到直播分页标签，等加载");
                 if (timedOut) [self failSearchStep:@"找直播分页标签"];
                 return;
             }
-            UIScrollView *list = DY778LargestList(window);
-            if (list) {
-                // 等列表有卡片先開始，唔好空列表即刻上拉。
-                self.listView = list;
-                if (self.visibleCells.count) { [self beginPatrolWithList:list]; return; }
-            }
-            if (timedOut) [self failSearchStep:@"等直播列表加载"];
+            self.searchAttempts++;
+            self.lastSearchTapAt = now;
+            // 第1次手勢、第2次 accessibility、第3次 sendActions、
+            // 第4次手勢（闊啲層數）、第5次 accessibility（闊啲）。
+            NSInteger methods[5] = {0, 1, 2, 0, 1};
+            NSInteger method = methods[self.searchAttempts - 1];
+            NSInteger levels = self.searchAttempts >= 4 ? 8 : 4;
+            NSArray<NSString *> *methodNames =
+                @[@"手势", @"accessibility", @"sendActions"];
+            CGRect tabFrame = [tab convertRect:tab.bounds toView:window];
+            DY778PatrolLog([NSString stringWithFormat:
+                @"点直播分页第 %ld/5 次（方法 %@，%@ label=%@ frame=%.0f,%.0f,%.0f,%.0f）",
+                (long)self.searchAttempts, methodNames[method],
+                NSStringFromClass(tab.class), tab.accessibilityLabel ?: @"",
+                tabFrame.origin.x, tabFrame.origin.y,
+                tabFrame.size.width, tabFrame.size.height]);
+            BOOL tapped = DY778ClickChainMethod(tab, window, @"直播分页",
+                                                levels, method);
+            DY778PatrolLog([NSString stringWithFormat:
+                @"直播分页第 %ld 次点击%@，等 2 秒验证是否选中",
+                (long)self.searchAttempts, tapped ? @"已派发" : @"派发失败"]);
             return;
         }
         default: return;
