@@ -16,3 +16,6 @@ FOUNDATION_EXPORT void DY778InstallRoomPatrol(void);
 FOUNDATION_EXPORT NSString *DY778RoomPatrolStatus(void);
 // 设置页动作：显示/隐藏浮动按钮并提示用法。
 FOUNDATION_EXPORT void DY778RoomPatrolToggleButton(void);
+// 设置页动作：显示/隐藏浮动「界面侦查」按钮。在首页/直播列表点它，
+// dump 顶部区与卡片区可点击元素到抓包记录（searchCapture.log，可复制）。
+FOUNDATION_EXPORT void DY778RoomPatrolToggleUIDumpButton(void);

@@ -16,6 +16,8 @@ typedef NS_ENUM(NSInteger, DY778PatrolState) {
 @property(nonatomic) DY778PatrolState state;
 @property(nonatomic, strong) NSTimer *timer;
 @property(nonatomic, strong) UIButton *button;
+@property(nonatomic, strong) UIButton *dumpButton;
+@property(nonatomic) BOOL uiDumpRunning;
 @property(nonatomic, weak) UIViewController *listController;
 @property(nonatomic, weak) UIScrollView *listView;
 @property(nonatomic, strong) NSMutableSet<NSString *> *visited;
@@ -298,6 +300,107 @@ static BOOL DY778SyntheticTap(UIWindow *window, CGPoint point, NSString *what) {
     }
 }
 
+// ---- 界面偵查（診斷）：dump 頂部區/卡片區可點擊元素真身 ----
+// 放大鏡/直播卡撳唔郁時用：用戶喺首頁同直播列表各撳一次浮動
+// 「界面偵查」掣，結果寫入 searchCapture.log（查看抓包記錄可複製）。
+// 主線程只快速收集輕量描述（逐 view @try、節點預算），
+// 格式化同寫 log 喺背景隊列做，防卡頓/閃退。
+static NSString *DY778UIDumpShort(NSString *text) {
+    if (![text isKindOfClass:NSString.class] || !text.length) return @"";
+    NSString *flat = [[text componentsSeparatedByCharactersInSet:
+        NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "];
+    if (flat.length > 40) flat = [[flat substringToIndex:40] stringByAppendingString:@"…"];
+    return flat;
+}
+static NSInteger DY778UIDumpTargetCount(UIView *view) {
+    NSInteger count = 0;
+    @try {
+        if ([view isKindOfClass:UIControl.class])
+            count += (NSInteger)[(UIControl *)view allTargets].count;
+        for (UIGestureRecognizer *gesture in view.gestureRecognizers ?: @[]) {
+            @try {
+                id targets = [gesture valueForKey:@"targets"];
+                if ([targets isKindOfClass:NSArray.class])
+                    count += (NSInteger)[(NSArray *)targets count];
+            } @catch (__unused NSException *exception) {}
+        }
+    } @catch (__unused NSException *exception) {}
+    return count;
+}
+static BOOL DY778UIDumpIsTappable(UIView *view) {
+    if ([view isKindOfClass:UIControl.class]) return YES;
+    if ([view isKindOfClass:UICollectionViewCell.class] ||
+        [view isKindOfClass:UITableViewCell.class]) return YES;
+    if ((view.accessibilityTraits & UIAccessibilityTraitButton) != 0) return YES;
+    for (UIGestureRecognizer *gesture in view.gestureRecognizers ?: @[])
+        if ([gesture isKindOfClass:UITapGestureRecognizer.class] && gesture.enabled)
+            return YES;
+    return NO;
+}
+static NSString *DY778UIDumpDescribe(UIView *view, UIWindow *window, NSString *tag) {
+    @try {
+        CGRect frame = [view convertRect:view.bounds toView:window];
+        NSString *text = @"";
+        if ([view isKindOfClass:UIButton.class])
+            text = [(UIButton *)view titleForState:UIControlStateNormal] ?: @"";
+        else if ([view isKindOfClass:UILabel.class])
+            text = [(UILabel *)view text] ?: @"";
+        return [NSString stringWithFormat:
+            @"[ui-%@] %@ label=\"%@\" text=\"%@\" frame=%.0f,%.0f,%.0f,%.0f gestures=%lu targets=%ld traits=%llu",
+            tag, NSStringFromClass(view.class),
+            DY778UIDumpShort(view.accessibilityLabel), DY778UIDumpShort(text),
+            frame.origin.x, frame.origin.y, frame.size.width, frame.size.height,
+            (unsigned long)(view.gestureRecognizers.count),
+            (long)DY778UIDumpTargetCount(view),
+            (unsigned long long)view.accessibilityTraits];
+    } @catch (__unused NSException *exception) { return nil; }
+}
+// 遞歸收集：regionTop=只收 frame 頂部 y<200；否則收全部（卡片子樹）。
+static void DY778UIDumpCollect(UIView *view, UIWindow *window, NSString *tag,
+                               BOOL regionTop, NSMutableArray<NSString *> *out,
+                               NSInteger cap, NSInteger *budget, UIView *excludeA,
+                               UIView *excludeB) {
+    if (*budget <= 0 || (NSInteger)out.count >= cap) return;
+    (*budget)--;
+    @try {
+        if (view == excludeA || view == excludeB) return;
+        if (view.hidden || view.alpha <= 0.05) return;
+        if ([NSStringFromClass(view.class) hasPrefix:@"DY778"]) return;
+        CGRect frame = [view convertRect:view.bounds toView:window];
+        BOOL inRegion = !regionTop ||
+            (frame.origin.y < 200 && CGRectGetMaxY(frame) > 0);
+        BOOL onScreen = CGRectIntersectsRect(frame, window.bounds) &&
+            frame.size.width >= 8 && frame.size.height >= 8;
+        // 頂部區：可點擊，或有 label（放大鏡可能係無手勢嘅圖標+父層手勢）。
+        BOOL interesting = DY778UIDumpIsTappable(view) ||
+            (regionTop && view.accessibilityLabel.length > 0);
+        if (inRegion && onScreen && interesting && view != window) {
+            NSString *line = DY778UIDumpDescribe(view, window, tag);
+            if (line.length && ![out containsObject:line]) [out addObject:line];
+        }
+    } @catch (__unused NSException *exception) {}
+    for (UIView *sub in view.subviews ?: @[])
+        DY778UIDumpCollect(sub, window, tag, regionTop, out, cap, budget,
+            excludeA, excludeB);
+}
+static void DY778UIDumpWrite(NSArray<NSString *> *lines) {
+    // 背景寫入 searchCapture.log（上限 200 條，同抓包記錄共用複製頁）。
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSUserDefaults *prefs = DY778Preferences();
+        @synchronized (prefs) {
+            id stored = [prefs objectForKey:@"searchCapture.log"];
+            NSMutableArray *log = [stored isKindOfClass:NSArray.class]
+                ? [stored mutableCopy] : [NSMutableArray new];
+            for (NSString *line in lines) [log addObject:[line copy]];
+            while (log.count > 200) [log removeObjectAtIndex:0];
+            [prefs setObject:[log copy] forKey:@"searchCapture.log"];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            DY778SuccessToast(@"界面侦查已写入抓包记录，可复制");
+        });
+    });
+}
+
 // ---- 自动搜索巡房：UI 模仿手动，唔用接口 ----
 // 付费防護：文案含購買類字樣嘅元素一律唔撳（同自動撳福袋掣一致）。
 static BOOL DY778PatrolTextIsPaid(NSString *text) {
@@ -487,6 +590,115 @@ static UIView *DY778FindLiveTab(UIWindow *window, UIView *exclude) {
         [self stopWithReason:@"按钮已隐藏"];
         [self.button removeFromSuperview];
     });
+}
+- (void)toggleDumpButton {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.dumpButton.superview) {
+            [self.dumpButton removeFromSuperview];
+            DY778Toast(@"界面侦查按钮已隐藏");
+            return;
+        }
+        UIWindow *window = DY778ActiveWindow();
+        if (!window) { DY778Toast(@"找不到当前窗口"); return; }
+        if (!self.dumpButton) {
+            UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+            button.frame = CGRectMake(12, window.bounds.size.height - 190, 104, 44);
+            button.layer.cornerRadius = 22;
+            button.backgroundColor = UIColor.systemPurpleColor;
+            button.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+            [button setTitle:@"界面侦查" forState:UIControlStateNormal];
+            [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+            [button addTarget:self action:@selector(dumpButtonTapped)
+                forControlEvents:UIControlEventTouchUpInside];
+            UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+                initWithTarget:self action:@selector(dumpButtonPanned:)];
+            [button addGestureRecognizer:pan];
+            self.dumpButton = button;
+        }
+        [window addSubview:self.dumpButton];
+        [window bringSubviewToFront:self.dumpButton];
+        DY778Toast(@"去首页/直播列表点「界面侦查」，再到抓包记录复制");
+    });
+}
+- (void)dumpButtonPanned:(UIPanGestureRecognizer *)pan {
+    CGPoint move = [pan translationInView:self.dumpButton.superview];
+    self.dumpButton.center = CGPointMake(self.dumpButton.center.x + move.x,
+        self.dumpButton.center.y + move.y);
+    [pan setTranslation:CGPointZero inView:self.dumpButton.superview];
+}
+- (void)dumpButtonTapped {
+    if (self.uiDumpRunning) return;
+    UIWindow *window = DY778ActiveWindow();
+    if (!window) { DY778Toast(@"找不到当前窗口"); return; }
+    self.uiDumpRunning = YES;
+    DY778Toast(@"界面侦查进行中…");
+    // 主線程快速收集（逐 view @try + 預算），格式化/寫入交背景。
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    @try {
+        UIViewController *top = DY778TopController();
+        [lines addObject:[NSString stringWithFormat:
+            @"[ui dump start] window=%.0fx%.0f top=%@ patrolState=%ld",
+            window.bounds.size.width, window.bounds.size.height,
+            NSStringFromClass(top.class), (long)self.state]];
+        // 合成觸摸私有接口可用性 + 歷史失敗記錄。
+        BOOL hasWindow = [UITouch instancesRespondToSelector:
+            NSSelectorFromString(@"_setWindow:")];
+        BOOL hasPhase = [UITouch instancesRespondToSelector:
+            NSSelectorFromString(@"_setPhase:")];
+        BOOL hasLocation = [UITouch instancesRespondToSelector:
+            NSSelectorFromString(@"_setLocationInWindow:resetPrevious:")];
+        BOOL hasEvent = [UIApplication.sharedApplication respondsToSelector:
+            NSSelectorFromString(@"_touchesEvent")];
+        BOOL hasAddTouch = [UIEvent instancesRespondToSelector:
+            NSSelectorFromString(@"_addTouch:forDelayedDelivery:")];
+        NSInteger privateFails = 0;
+        id patrolLog = [DY778Preferences() objectForKey:@"luckyFilter.log"];
+        if ([patrolLog isKindOfClass:NSArray.class])
+            for (id entry in (NSArray *)patrolLog)
+                if ([entry isKindOfClass:NSString.class] &&
+                    [(NSString *)entry containsString:@"私有觸摸接口不可用"])
+                    privateFails++;
+        [lines addObject:[NSString stringWithFormat:
+            @"[ui] syntheticTouch privateAPI setWindow=%d setPhase=%d setLocation=%d touchesEvent=%d addTouch=%d pastPrivateFailLogs=%ld",
+            hasWindow, hasPhase, hasLocation, hasEvent, hasAddTouch,
+            (long)privateFails]];
+        NSInteger budget = 8000;
+        NSMutableArray<NSString *> *topLines = [NSMutableArray array];
+        DY778UIDumpCollect(window, window, @"top", YES, topLines, 80, &budget,
+            self.button, self.dumpButton);
+        [lines addObjectsFromArray:topLines];
+        // 卡片區：最大列表嘅可見 cell 及其可點擊子元素。
+        UIScrollView *list = DY778LargestList(window);
+        NSArray<UIView *> *cells = @[];
+        @try {
+            if ([list isKindOfClass:UICollectionView.class])
+                cells = [(UICollectionView *)list visibleCells] ?: @[];
+            else if ([list isKindOfClass:UITableView.class])
+                cells = [(UITableView *)list visibleCells] ?: @[];
+        } @catch (__unused NSException *exception) { cells = @[]; }
+        [lines addObject:[NSString stringWithFormat:
+            @"[ui] list=%@ visibleCells=%lu", NSStringFromClass(list.class),
+            (unsigned long)cells.count]];
+        NSMutableArray<NSString *> *cardLines = [NSMutableArray array];
+        for (UIView *cell in cells) {
+            if ((NSInteger)cardLines.count >= 90) break;
+            DY778UIDumpCollect(cell, window, @"card", NO, cardLines, 90,
+                &budget, self.button, self.dumpButton);
+        }
+        [lines addObjectsFromArray:cardLines];
+        [lines addObject:[NSString stringWithFormat:
+            @"[ui dump end] top=%lu card=%lu budgetLeft=%ld",
+            (unsigned long)topLines.count, (unsigned long)cardLines.count,
+            (long)budget]];
+    } @catch (NSException *exception) {
+        [lines addObject:[NSString stringWithFormat:
+            @"[ui dump error] %@", exception.name]];
+    }
+    while (lines.count > 180) [lines removeObjectAtIndex:2];
+    DY778PatrolLog([NSString stringWithFormat:
+        @"界面侦查完成 %lu 行，已写入抓包记录", (unsigned long)lines.count]);
+    DY778UIDumpWrite([lines copy]);
+    self.uiDumpRunning = NO;
 }
 - (void)buttonPanned:(UIPanGestureRecognizer *)pan {
     CGPoint move = [pan translationInView:self.button.superview];
@@ -986,4 +1198,8 @@ void DY778RoomPatrolToggleButton(void) {
     BOOL enabled = !DY778Bool(@"luckyFilter.searchEnabled");
     DY778Set(@"luckyFilter.searchEnabled", @(enabled));
     DY778Toast(enabled ? @"巡房按钮已显示：点「开始巡房」自动搜索巡房" : @"巡房按钮已隐藏");
+}
+
+void DY778RoomPatrolToggleUIDumpButton(void) {
+    [[DY778RoomPatrol shared] toggleDumpButton];
 }
