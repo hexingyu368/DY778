@@ -456,6 +456,39 @@ static BOOL DY778LynxTouchDispatch(UIView *card, UIWindow *window) {
                 exception.name]);
         }
     }
+    // 1.1-33：KVC 設完驗證 view/window 真係入咗未（readonly 屬性
+    // KVC 可能靜默失敗）。空就試私有 setter _setView:/_setWindow:/
+    // setView:/setWindow:，再 log locationInView 驗證座標。
+    if (!touch.view || !touch.window) {
+        NSArray<NSArray *> *setters = @[
+            @[@"_setView:", lynxView], @[@"setView:", lynxView],
+            @[@"_setWindow:", window], @[@"setWindow:", window],
+        ];
+        for (NSArray *pair in setters) {
+            SEL sel = NSSelectorFromString(pair[0]);
+            if (![touch respondsToSelector:sel]) continue;
+            @try {
+                ((void (*)(id, SEL, id))objc_msgSend)(touch, sel, pair[1]);
+                DY778PatrolLog([NSString stringWithFormat:
+                    @"Lynx触摸派发：私有 setter %@ 已叫", pair[0]]);
+            } @catch (NSException *exception) {
+                DY778PatrolLog([NSString stringWithFormat:
+                    @"Lynx触摸派发：私有 setter %@ exception=%@",
+                    pair[0], exception.name]);
+            }
+        }
+    }
+    CGPoint inLynx = [touch locationInView:lynxView];
+    CGPoint inWindow = [touch locationInView:window];
+    CGPoint inNil = [touch locationInView:nil];
+    DY778PatrolLog([NSString stringWithFormat:
+        @"Lynx触摸派发：touch.view=%@ touch.window=%@ "
+        @"locationInLynx=%.0f,%.0f locationInWindow=%.0f,%.0f "
+        @"locationInNil=%.0f,%.0f phase=%ld tapCount=%lu",
+        touch.view ? NSStringFromClass(touch.view.class) : @"nil",
+        touch.window ? NSStringFromClass(touch.window.class) : @"nil",
+        inLynx.x, inLynx.y, inWindow.x, inWindow.y, inNil.x, inNil.y,
+        (long)touch.phase, (unsigned long)touch.tapCount]);
     id event = nil;
     @try {
         event = [[UIApplication sharedApplication] valueForKey:@"_touchesEvent"];
