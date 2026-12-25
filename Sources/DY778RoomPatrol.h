@@ -19,3 +19,5 @@ FOUNDATION_EXPORT void DY778RoomPatrolToggleButton(void);
 // 设置页动作：显示/隐藏浮动「界面侦查」按钮。在首页/直播列表点它，
 // dump 顶部区与卡片区可点击元素到抓包记录（searchCapture.log，可复制）。
 FOUNDATION_EXPORT void DY778RoomPatrolToggleUIDumpButton(void);
+// 设置页动作：打开巡房日志查看页（luckyFilter.log 最近 100 条，可复制/清空）。
+FOUNDATION_EXPORT void DY778PresentRoomPatrolLog(UIViewController *source);

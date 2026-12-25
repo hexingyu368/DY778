@@ -124,6 +124,7 @@ static NSDictionary *DY778LuckySearchSection(void) {
         DY778Row(@"每房停留秒数", @"没福袋时停留秒数，默认10", @"number", @"luckyFilter.staySeconds", @"clock"),
         DY778Row(@"换房间隔秒数", @"返回列表后等待秒数", @"number", @"luckyFilter.switchInterval", @"arrow.triangle.2.circlepath"),
         DY778Row(@"界面侦查", @"显示/隐藏浮动侦查按钮：在首页和直播列表各点一次，结果写入抓包记录可复制", @"action", @"roomPatrol.uiDump", @"scope"),
+        DY778Row(@"查看巡房日志", @"查看、复制或清空最近100条巡房与筛选日志", @"action", @"roomPatrol.log", @"doc.text"),
         DY778Row(@"搜索抓包模式", @"开启后手动搜索并点直播分页面，记录接口供开发接通", @"switch", @"searchCapture.enabled", @"record.circle"),
         DY778Row(@"查看抓包记录", @"查看、复制或清空脱敏记录", @"action", @"searchCapture.view", @"doc.text.magnifyingglass")]);
 }
@@ -2670,6 +2671,7 @@ static NSString *DY778CommentPreviewIssue(NSString *sample) {
     if ([key isEqualToString:@"searchCapture.view"]) { DY778PresentSearchCapture(self); return; }
     if ([key isEqualToString:@"roomPatrol.toggle"]) { DY778RoomPatrolToggleButton(); [self refresh]; return; }
     if ([key isEqualToString:@"roomPatrol.uiDump"]) { DY778RoomPatrolToggleUIDumpButton(); return; }
+    if ([key isEqualToString:@"roomPatrol.log"]) { DY778PresentRoomPatrolLog(self); return; }
     if ([key isEqualToString:@"resetSuperLuckyPosition"]) {
         for (NSString *positionKey in @[@"superLucky.entryPosition.portrait", @"superLucky.entryPosition.landscape"])
             [DY778Preferences() removeObjectForKey:positionKey];

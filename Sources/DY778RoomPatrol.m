@@ -1436,3 +1436,62 @@ void DY778RoomPatrolToggleButton(void) {
 void DY778RoomPatrolToggleUIDumpButton(void) {
     [[DY778RoomPatrol shared] toggleDumpButton];
 }
+
+// 巡房日志查看页：luckyFilter.log 最近 100 条（巡房/筛选共用），可复制/清空。
+static NSString *DY778RoomPatrolLogText(void) {
+    id stored = [DY778Preferences() objectForKey:@"luckyFilter.log"];
+    NSArray *log = [stored isKindOfClass:NSArray.class] ? stored : @[];
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (id entry in log) if ([entry isKindOfClass:NSString.class]) [lines addObject:entry];
+    if (!lines.count)
+        return @"暂无巡房日志。点浮动「开始巡房」运行一次后，再回来查看卡在哪一步。";
+    if (lines.count > 100)
+        lines = [[lines subarrayWithRange:NSMakeRange(lines.count - 100, 100)] mutableCopy];
+    return [lines componentsJoinedByString:@"\n"];
+}
+
+@interface DY778RoomPatrolLogController : UIViewController
+@property(nonatomic, strong) UITextView *textView;
+@end
+
+@implementation DY778RoomPatrolLogController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"巡房日志";
+    DY778StyleController(self);
+    self.textView = [UITextView new];
+    self.textView.editable = NO;
+    self.textView.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
+    self.textView.text = DY778RoomPatrolLogText();
+    self.textView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.textView];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.textView.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+        [self.textView.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor],
+        [self.textView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:12],
+        [self.textView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-12]]];
+    self.navigationItem.rightBarButtonItems = @[
+        [[UIBarButtonItem alloc] initWithTitle:@"复制" style:UIBarButtonItemStylePlain
+            target:self action:@selector(copyLog)],
+        [[UIBarButtonItem alloc] initWithTitle:@"清空" style:UIBarButtonItemStylePlain
+            target:self action:@selector(clearLog)]];
+    // 打开即滚到最新一条。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSRange end = NSMakeRange(self.textView.text.length, 0);
+        [self.textView scrollRangeToVisible:end];
+    });
+}
+- (void)copyLog {
+    UIPasteboard.generalPasteboard.string = DY778RoomPatrolLogText();
+    DY778SuccessToast(@"巡房日志已复制");
+}
+- (void)clearLog {
+    [DY778Preferences() removeObjectForKey:@"luckyFilter.log"];
+    self.textView.text = DY778RoomPatrolLogText();
+    DY778SuccessToast(@"巡房日志已清空");
+}
+@end
+
+void DY778PresentRoomPatrolLog(UIViewController *source) {
+    DY778PresentController(source, [DY778RoomPatrolLogController new]);
+}
