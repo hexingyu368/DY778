@@ -108,11 +108,11 @@ static NSDictionary *DY778TimingSection(NSString *prefix) {
 }
 static NSDictionary *DY778LuckyFilterSection(void) {
     return DY778Section(@"福袋筛选与卡时间", @"普通福袋与超级福袋共用，默认关闭。最低价值按奖品名数字识别（如100钻石），无法识别时跳过并记录。卡时间：约15分钟福袋剩4分钟、10分钟剩3分钟、5分钟剩1分钟、1分钟剩约12秒才参与。跳过与等待原因会写入筛选日志。", @[
-        DY778Row(@"启用筛选", @"按下方条件决定是否自动参与", @"switch", @"luckyFilter.enabled", @"line.3.horizontal.decrease.circle"),
         DY778Row(@"卡时间参与", @"等到临近开奖才参与，见上方说明", @"switch", @"luckyFilter.timing", @"timer"),
         DY778Row(@"最低价值", @"钻/抖币/元，0表示不限", @"number", @"luckyFilter.minValue", @"diamond"),
         DY778Row(@"剩余时间下限", @"秒，0表示不限；少于此数跳过", @"number", @"luckyFilter.minRemaining", @"hourglass.bottomhalf.filled"),
         DY778Row(@"剩余时间上限", @"秒，0表示不限；超过上限直接跳过", @"number", @"luckyFilter.maxRemaining", @"hourglass.tophalf.filled"),
+        DY778Row(@"开启黑白名单筛选", @"关闭只停用筛选，下方黑白名单等参数保留不清空；开启按保存的参数筛选", @"switch", @"luckyFilter.enabled", @"line.3.horizontal.decrease.circle"),
         DY778Row(@"关键词黑名单", @"逗号分隔，命中奖品名或主播名跳过", @"text", @"luckyFilter.blacklist", @"nosign"),
         DY778Row(@"关键词白名单", @"逗号分隔，填了只参加奖品名或主播名命中白名单的福袋，黑名单优先", @"text", @"luckyFilter.whitelist", @"checkmark.circle")]);
 }

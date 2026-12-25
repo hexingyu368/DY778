@@ -71,6 +71,11 @@ typedef NS_ENUM(NSInteger, DY778PatrolState) {
 @property(nonatomic) NSTimeInterval lastDrawPopupTapAt;
 @property(nonatomic) BOOL drawSawActive;
 @property(nonatomic) NSTimeInterval drawWaitLoggedAt;
+// 未抽中結果彈窗（1.1-43）：開獎後彈「未抽中」界面要撳×關閉先恢復掃房。
+@property(nonatomic) NSInteger drawResultCloseTapCount;
+@property(nonatomic) NSTimeInterval lastDrawResultCloseTapAt;
+@property(nonatomic) NSTimeInterval drawResultSeenSince;
+@property(nonatomic) NSTimeInterval drawResultSuppressUntil;
 + (instancetype)shared;
 @end
 
@@ -1449,6 +1454,56 @@ static UIView *DY778FindDrawPopupButton(UIWindow *window, UIView *exclude,
     }
     return nil;
 }
+
+// ---- 未抽中結果彈窗（1.1-43）----
+// 開獎傳送抽完未中，抖音彈結果界面（未抽中/很遗憾…）要撳×先走得甩；
+// 唔關閉巡房會俾彈窗擋住停喺度。只認未中/結束文案，中獎彈窗唔自動關
+// （驚要領獎）。關閉掣認 ×/关闭/知道了/确定/好的，付費字樣唔撳。
+static BOOL DY778DrawResultCloseText(NSString *text) {
+    NSString *normalized = DY778JoinNormalizedText(text);
+    if (!normalized.length || DY778PatrolTextIsPaid(normalized)) return NO;
+    for (NSString *exact in @[@"×", @"✕", @"✖", @"╳", @"关闭", @"關閉",
+                              @"知道了", @"确定", @"確定", @"好的", @"close"])
+        if ([normalized isEqual:exact] ||
+            [normalized.lowercaseString isEqual:exact]) return YES;
+    for (NSString *good in @[@"关闭弹窗", @"關閉彈窗", @"关闭页面",
+                             @"關閉頁面", @"我知道了"])
+        if ([normalized containsString:good]) return YES;
+    return NO;
+}
+// 搵未抽中結果彈窗關閉掣；hasResultOut 表示見到結果文案（就算搵唔到掣），
+// contextOut 回結果文案摘錄（log 用）。
+static UIView *DY778FindDrawResultCloseButton(UIWindow *window, UIView *exclude,
+                                              NSString **contextOut,
+                                              BOOL *hasResultOut) {
+    if (contextOut) *contextOut = nil;
+    if (hasResultOut) *hasResultOut = NO;
+    NSMutableArray<NSString *> *texts = [NSMutableArray array];
+    NSInteger budget = 6000;
+    DY778CollectVisibleTexts(window, window, texts, &budget);
+    NSString *context = nil;
+    for (NSString *text in texts) {
+        for (NSString *phrase in @[@"未抽中", @"没抽中", @"沒抽中",
+                                   @"未中奖", @"未中獎", @"很遗憾",
+                                   @"很遺憾", @"谢谢参与", @"謝謝參與",
+                                   @"开奖结果", @"開獎結果",
+                                   @"本场已开奖", @"本場已開獎",
+                                   @"福袋已结束", @"福袋已結束"]) {
+            if ([text containsString:phrase]) { context = text; break; }
+        }
+        if (context) break;
+    }
+    if (!context) return nil;
+    if (hasResultOut) *hasResultOut = YES;
+    if (contextOut) *contextOut = context;
+    NSArray<UIView *> *candidates = DY778PatrolFind(window,
+        ^BOOL(NSString *text) { return DY778DrawResultCloseText(text); });
+    for (UIView *candidate in candidates) {
+        if (candidate == exclude) continue;
+        return candidate;
+    }
+    return nil;
+}
 // 放大鏡/搜索入口：label 含搜索/search，優先頂部最右；冇 label 就用右上按鈕兜底。
 static UIView *DY778FindSearchEntry(UIWindow *window, UIView *exclude) {
     NSArray<UIView *> *candidates = DY778PatrolFind(window, ^BOOL(NSString *text) {
@@ -2030,6 +2085,10 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
     self.drawWait = NO;
     self.drawPopupTapCount = 0;
     self.drawSawActive = NO;
+    self.drawResultCloseTapCount = 0;
+    self.lastDrawResultCloseTapAt = 0;
+    self.drawResultSeenSince = 0;
+    self.drawResultSuppressUntil = 0;
     self.roomsVisited = 0;
     self.scrollRounds = 0;
     self.searchAttempts = 0;
@@ -2332,6 +2391,10 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
     self.drawWait = NO;
     self.drawPopupTapCount = 0;
     self.drawSawActive = NO;
+    self.drawResultCloseTapCount = 0;
+    self.lastDrawResultCloseTapAt = 0;
+    self.drawResultSeenSince = 0;
+    self.drawResultSuppressUntil = 0;
     [self.timer invalidate]; self.timer = nil;
     [self setStatus:[NSString stringWithFormat:@"已停止（%@），共进 %ld 间", reason, (long)self.roomsVisited]];
     DY778PatrolLog(self.statusText);
@@ -2502,6 +2565,62 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
     if (!window) return self.drawWait;
     NSString *context = nil;
     UIView *popup = DY778FindDrawPopupButton(window, self.button, &context);
+    // 未抽中結果彈窗優先關閉（1.1-43）：唔關巡房俾彈窗擋住停喺度。
+    NSString *resultContext = nil;
+    BOOL hasResult = NO;
+    UIView *resultClose = DY778FindDrawResultCloseButton(window, self.button,
+        &resultContext, &hasResult);
+    if (hasResult && now < self.drawResultSuppressUntil) {
+        // 兜底強制恢復後冷卻 60 秒，唔好即刻又暫停；巡房照行，
+        // 冷卻完彈窗仲喺度先再試關閉。
+        hasResult = NO;
+    }
+    if (hasResult) {
+        if (self.drawResultSeenSince <= 0) {
+            self.drawResultSeenSince = now;
+            self.drawResultCloseTapCount = 0;
+            self.lastDrawResultCloseTapAt = 0;
+            if (!self.drawWait) {
+                // 掃房途中直接彈結果（未經傳送暫停）都入暫停，關完恢復。
+                self.drawWait = YES;
+                self.drawWaitSince = now;
+                self.drawSawActive = YES;
+                self.drawWaitLoggedAt = now;
+            }
+            DY778PatrolLog([NSString stringWithFormat:
+                @"偵測到抽獎結果彈窗（%@），自動撳×關閉後恢復掃房",
+                resultContext ?: @"文案未知"]);
+            [self setStatus:@"抽獎結果彈窗，關閉中"];
+        }
+        if (resultClose && self.drawResultCloseTapCount < 5 &&
+            now - self.lastDrawResultCloseTapAt >= 2) {
+            self.drawResultCloseTapCount++;
+            self.lastDrawResultCloseTapAt = now;
+            BOOL tapped = DY778ClickChain(resultClose, window,
+                @"未抽中彈窗關閉", 6);
+            DY778PatrolLog([NSString stringWithFormat:
+                @"第 %ld/5 次撳未抽中彈窗關閉掣（%@）",
+                (long)self.drawResultCloseTapCount,
+                tapped ? @"已派發" : @"派發失敗"]);
+            return YES;
+        }
+        // 撳極唔走/搵唔到關閉掣：等 15 秒兜底強制恢復，唔好停死。
+        if (now - self.drawResultSeenSince < 15) return YES;
+        DY778PatrolLog(@"未抽中彈窗關唔甩，15 秒兜底強制恢復掃房");
+        self.drawResultSuppressUntil = now + 60;
+        // 跌落下面恢復邏輯（drawWait 已開，ended/timedOut 強制成立）。
+    } else if (self.drawResultSeenSince > 0) {
+        // 結果彈窗已消失（關閉成功）：-1 做已關閉標記，即刻恢復。
+        DY778PatrolLog(@"未抽中彈窗已關閉，自動恢復掃房");
+        self.drawResultSeenSince = -1;
+        self.drawResultCloseTapCount = 0;
+        self.lastDrawResultCloseTapAt = 0;
+        if (self.drawWait) {
+            // 扮成已結束，跌落下面恢復邏輯即刻恢復。
+            self.drawWaitSince = now - 10;
+            self.drawSawActive = YES;
+        }
+    }
     if (!self.drawWait) {
         if (!popup) return NO;
         self.drawWait = YES;
@@ -2541,9 +2660,14 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
     NSTimeInterval waited = now - self.drawWaitSince;
     // 恢復條件：見到結束狀態；或見過進行中之後狀態消失（開獎完成
     // 助手重置）；或等太耐兜底（未見進行中 90 秒、進行中 20 分鐘）。
-    BOOL statusCleared = self.drawSawActive && !active && !popup &&
-        waited >= 10;
+    BOOL statusCleared = self.drawSawActive && !popup && waited >= 10 &&
+        (!active || self.drawResultSeenSince < 0);
     BOOL timedOut = self.drawSawActive ? waited >= 1200 : waited >= 90;
+    // 結果彈窗兜底（1.1-43）：見到未抽中超過 15 秒關唔甩，強制恢復；
+    // 彈窗啱啱關閉（drawResultSeenSince 已清、waited 人為拉到 10 秒）
+    // 且狀態唔再進行中都即刻恢復。
+    if (self.drawResultSeenSince > 0 &&
+        now - self.drawResultSeenSince >= 15) timedOut = YES;
     if (!(ended && waited >= 3) && !statusCleared && !timedOut) {
         if (now - self.drawWaitLoggedAt >= 15) {
             self.drawWaitLoggedAt = now;
@@ -2562,6 +2686,9 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
     self.drawWait = NO;
     self.drawPopupTapCount = 0;
     self.drawSawActive = NO;
+    self.drawResultCloseTapCount = 0;
+    self.lastDrawResultCloseTapAt = 0;
+    self.drawResultSeenSince = 0;
     self.luckySeen = NO;
     self.superSeen = NO;
     self.joinTapCount = 0;
