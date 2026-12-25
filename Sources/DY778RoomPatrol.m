@@ -657,6 +657,65 @@ static BOOL DY778LynxTouchDispatch(UIView *card, UIWindow *window) {
     DY778PatrolLog([NSString stringWithFormat:
         @"Lynx触摸派发：event=%@",
         event ? NSStringFromClass([event class]) : @"nil"]);
+    // 1.1-36：監聽證實合成 event 嘅 touches 集係空 {}，真 event
+    // 包含個 touch，Lynx click 處理可能查 event 入面有冇 touch
+    // 先入房。逐個試私有方法將合成 touch 加入 event，log 數量驗證。
+    if (event) {
+        SEL addTouchApp = NSSelectorFromString(@"_addTouch:forEvent:");
+        if ([[UIApplication sharedApplication]
+                respondsToSelector:addTouchApp]) {
+            @try {
+                ((void (*)(id, SEL, id, id))objc_msgSend)(
+                    [UIApplication sharedApplication], addTouchApp,
+                    touch, event);
+                DY778PatrolLog(@"Lynx触摸派发：UIApplication _addTouch:forEvent: 已叫");
+            } @catch (NSException *exception) {
+                DY778PatrolLog([NSString stringWithFormat:
+                    @"Lynx触摸派发：_addTouch:forEvent: exception=%@",
+                    exception.name]);
+            }
+        }
+        SEL addTouchEvent = NSSelectorFromString(@"_addTouch:");
+        if ([event respondsToSelector:addTouchEvent]) {
+            @try {
+                ((void (*)(id, SEL, id))objc_msgSend)(
+                    event, addTouchEvent, touch);
+                DY778PatrolLog(@"Lynx触摸派发：event _addTouch: 已叫");
+            } @catch (NSException *exception) {
+                DY778PatrolLog([NSString stringWithFormat:
+                    @"Lynx触摸派发：event _addTouch: exception=%@",
+                    exception.name]);
+            }
+        }
+        @try {
+            id touches = [event valueForKey:@"_touches"];
+            if ([touches isKindOfClass:NSMutableSet.class]) {
+                [(NSMutableSet *)touches addObject:touch];
+                DY778PatrolLog(@"Lynx触摸派发：event _touches 已加入 touch");
+            } else if ([touches isKindOfClass:NSSet.class]) {
+                NSMutableSet *merged =
+                    [NSMutableSet setWithSet:(NSSet *)touches];
+                [merged addObject:touch];
+                [event setValue:merged forKey:@"_touches"];
+                DY778PatrolLog(@"Lynx触摸派发：event _touches 已換入 touch");
+            } else {
+                DY778PatrolLog([NSString stringWithFormat:
+                    @"Lynx触摸派发：event _touches 類型=%@",
+                    touches ? NSStringFromClass([touches class])
+                            : @"nil"]);
+            }
+        } @catch (NSException *exception) {
+            DY778PatrolLog([NSString stringWithFormat:
+                @"Lynx触摸派发：event _touches exception=%@",
+                exception.name]);
+        }
+        NSUInteger allCount = 0;
+        @try { allCount = [(UIEvent *)event allTouches].count; }
+        @catch (__unused NSException *exception) {}
+        DY778PatrolLog([NSString stringWithFormat:
+            @"Lynx触摸派发：event allTouches 數量=%lu（真 event 應>=1）",
+            (unsigned long)allCount]);
+    }
     NSSet<UITouch *> *touchSet = [NSSet setWithObject:touch];
     __block BOOL dispatched = NO;
     if (handler) {
@@ -726,21 +785,12 @@ static BOOL DY778LynxTouchDispatch(UIView *card, UIWindow *window) {
                     hasEndedInner ? @"touchesEndedInner" : @"touchesEnded",
                     exception.name]);
             }
-            if (hasSendClick) {
-                DY778PatrolLog(@"Lynx触摸派发：派发 handler sendClickEvent:");
-                @try {
-                    ((void (*)(id, SEL, id))objc_msgSend)(
-                        handler, sendClick, touch);
-                    dispatched = YES;
-                    DY778PatrolLog(@"Lynx触摸派发：handler sendClickEvent: 成功");
-                } @catch (NSException *exception) {
-                    DY778PatrolLog([NSString stringWithFormat:
-                        @"Lynx触摸派发：handler sendClickEvent: exception=%@",
-                        exception.name]);
-                }
-            } else {
-                DY778PatrolLog(@"Lynx触摸派发：handler 无 sendClickEvent:，跳过");
-            }
+            // 1.1-36：監聽證實 touchesEndedInner 本身已觸發
+            // sendClickEvent 一次，我哋再叫一次變兩次，同手動
+            // 唔同。移除額外嗰次，靠 endedInner 觸發。
+            DY778PatrolLog([NSString stringWithFormat:
+                @"Lynx触摸派发：唔額外叫 sendClickEvent（hasSendClick=%d，"
+                @"靠 endedInner 觸發）", hasSendClick]);
         });
     } else {
         DY778PatrolLog(@"Lynx触摸派发：未找到 LynxTouchHandler，只派发 LynxView");
