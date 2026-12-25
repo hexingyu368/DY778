@@ -4,6 +4,8 @@
 #import "DY778LuckyBag.h"
 #import "DY778LuckyFilter.h"
 #import "DY778SuperLucky.h"
+#import <dlfcn.h>
+#import <mach/mach_time.h>
 
 typedef NS_ENUM(NSInteger, DY778PatrolState) {
     DY778PatrolIdle, DY778PatrolPick, DY778PatrolEntering,
@@ -40,7 +42,7 @@ typedef NS_ENUM(NSInteger, DY778PatrolState) {
 @property(nonatomic, weak) UIView *currentCardView;
 @property(nonatomic) BOOL currentIsLynxCard;
 // Lynx 卡逐種方法重試：第幾次（1 accessibility 本身、2 accessibility
-// 祖先、3 手勢、4 sendActions、5 Lynx觸摸派發）；identity 用嚟喺卡被
+// 祖先、3 手勢、4 sendActions、5 Lynx觸摸派發、6 系統觸摸）；identity 用嚟喺卡被
 // 回收時重新搵返。
 @property(nonatomic) NSInteger cardTapAttempt;
 @property(nonatomic, copy) NSString *currentCardIdentity;
@@ -522,6 +524,84 @@ static BOOL DY778LynxTouchDispatch(UIView *card, UIWindow *window) {
             exception.name]);
     }
     return dispatched;
+}
+
+// 第 6 種入房方法「系統觸摸」：真機 1.1-28 合成 UITouch 派發全部
+// 成功但入唔到房（觸摸冇入 event 觸摸集，Lynx 唔認）。改用
+// IOHIDEvent 系統級觸摸（SimulateTouch/PTFakeTouch 已知寫法），
+// 經 UIApplication _enqueueHIDEvent: 入系統觸摸管線。全部 dlsym +
+// respondsToSelector + @try，符號唔存在只記 log 唔閃退。
+typedef struct __IOHIDEvent *DY778IOHIDEventRef;
+typedef DY778IOHIDEventRef (*DY778CreateFingerFn)(CFAllocatorRef, uint64_t,
+    uint32_t, uint32_t, uint32_t, double, double, double, double, double,
+    BOOL, BOOL, uint32_t);
+typedef void (*DY778SetIntegerFn)(DY778IOHIDEventRef, uint32_t, NSInteger);
+typedef void (*DY778SetSenderFn)(DY778IOHIDEventRef, uint64_t);
+static BOOL DY778SystemTouchDispatch(UIView *card, UIWindow *window) {
+    if (!card || !window || ![NSThread isMainThread]) {
+        DY778PatrolLog(@"系统触摸失败：卡片/窗口为空或不在主线程");
+        return NO;
+    }
+    CGRect frame = [card convertRect:card.bounds toView:window];
+    CGPoint point = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
+    if ([(card.accessibilityLabel ?: @"") containsString:@"头像"]) {
+        point = CGPointMake(window.bounds.size.width / 2,
+                            CGRectGetMidY(frame) + 220);
+        point.y = MIN(point.y, window.bounds.size.height - 60);
+        point.y = MAX(point.y, 140);
+    }
+    double nx = point.x / MAX(window.bounds.size.width, 1);
+    double ny = point.y / MAX(window.bounds.size.height, 1);
+    DY778PatrolLog([NSString stringWithFormat:
+        @"系统触摸坐标：%.0f,%.0f 归一化 %.3f,%.3f", point.x, point.y, nx, ny]);
+    void *handle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit",
+                          RTLD_LAZY);
+    DY778CreateFingerFn createFinger = handle ? (DY778CreateFingerFn)dlsym(
+        handle, "IOHIDEventCreateDigitizerFingerEvent") : NULL;
+    DY778SetIntegerFn setInteger = handle ? (DY778SetIntegerFn)dlsym(
+        handle, "IOHIDEventSetIntegerValue") : NULL;
+    DY778SetSenderFn setSender = handle ? (DY778SetSenderFn)dlsym(
+        handle, "IOHIDEventSetSenderID") : NULL;
+    DY778PatrolLog([NSString stringWithFormat:
+        @"系统触摸 dlsym：IOKit=%d createFinger=%d setInteger=%d setSender=%d",
+        handle != NULL, createFinger != NULL, setInteger != NULL,
+        setSender != NULL]);
+    SEL enqueueSelector = NSSelectorFromString(@"_enqueueHIDEvent:");
+    UIApplication *app = [UIApplication sharedApplication];
+    if (!createFinger || ![app respondsToSelector:enqueueSelector]) {
+        DY778PatrolLog(@"系统触摸失败：IOHIDEvent 或 _enqueueHIDEvent 不可用");
+        return NO;
+    }
+    __block BOOL ok = NO;
+    for (NSInteger phase = 0; phase < 2; phase++) {
+        BOOL down = phase == 0;
+        dispatch_block_t send = ^{
+            @try {
+                DY778IOHIDEventRef event = createFinger(
+                    kCFAllocatorDefault, mach_absolute_time(), 0, 2, 3,
+                    nx, ny, 0, 0, 0, down, down, 0);
+                if (!event) {
+                    DY778PatrolLog(@"系统触摸：创建 event 失败");
+                    return;
+                }
+                if (setInteger) setInteger(event, 0xB0019, 1);
+                if (setSender) setSender(event, 0x8000000817319372ULL);
+                ((void (*)(id, SEL, DY778IOHIDEventRef))objc_msgSend)(
+                    app, enqueueSelector, event);
+                CFRelease((CFTypeRef)event);
+                ok = YES;
+                DY778PatrolLog(down ? @"系统触摸：began 已发送"
+                                    : @"系统触摸：ended 已发送");
+            } @catch (NSException *exception) {
+                DY778PatrolLog([NSString stringWithFormat:
+                    @"系统触摸 exception=%@", exception.name]);
+            }
+        };
+        if (down) send();
+        else dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), send);
+    }
+    return ok;
 }
 static BOOL DY778TapJoinTarget(UIView *target) {
     DY778LastTapFailReason = nil;
@@ -1450,18 +1530,19 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
             }
     }
     NSArray<NSString *> *methodNames = @[@"accessibility本身",
-        @"accessibility祖先", @"手势", @"sendActions", @"Lynx触摸派发"];
-    NSString *methodName = (attempt >= 1 && attempt <= 5)
+        @"accessibility祖先", @"手势", @"sendActions", @"Lynx触摸派发",
+        @"系统触摸"];
+    NSString *methodName = (attempt >= 1 && attempt <= 6)
         ? methodNames[attempt - 1] : @"未知";
     if (!card.window) {
         DY778PatrolLog([NSString stringWithFormat:
-            @"点直播卡片第 %ld/5 次（方法 %@）卡片已不在画面，跳过此方法",
+            @"点直播卡片第 %ld/6 次（方法 %@）卡片已不在画面，跳过此方法",
             (long)attempt, methodName]);
         return NO;
     }
     CGRect frame = [card convertRect:card.bounds toView:window];
     DY778PatrolLog([NSString stringWithFormat:
-        @"点直播卡片第 %ld/5 次（方法 %@，%@ label=%@ frame=%.0f,%.0f,%.0f,%.0f）",
+        @"点直播卡片第 %ld/6 次（方法 %@，%@ label=%@ frame=%.0f,%.0f,%.0f,%.0f）",
         (long)attempt, methodName, NSStringFromClass(card.class),
         card.accessibilityLabel ?: @"",
         frame.origin.x, frame.origin.y, frame.size.width, frame.size.height]);
@@ -1479,8 +1560,11 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
         case 4: // sendActions
             tapped = DY778ClickChainMethod(card, window, @"直播卡片", 10, 2);
             break;
-        default: // Lynx觸摸派發（合成 UITouch 座標派發畀 handler/LynxView）
+        case 5: // Lynx觸摸派發（合成 UITouch 座標派發畀 handler/LynxView）
             tapped = DY778LynxTouchDispatch(card, window);
+            break;
+        default: // 系統觸摸（IOHIDEvent）
+            tapped = DY778SystemTouchDispatch(card, window);
             break;
     }
     DY778PatrolLog([NSString stringWithFormat:
@@ -1614,7 +1698,7 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
             // accessibility 本身 → 祖先 → 手勢 → sendActions →
             // Lynx觸摸派發（共 5 種）；標準 cell 再點一次。
             // 五種都入唔到先換下一張。
-            NSInteger maxAttempts = self.currentIsLynxCard ? 5 : 2;
+            NSInteger maxAttempts = self.currentIsLynxCard ? 6 : 2;
             if (self.cardTapAttempt < maxAttempts &&
                 now - self.stateSince >= 4 && self.listView.window) {
                 UIWindow *window = DY778ActiveWindow();
@@ -1634,7 +1718,7 @@ static UIScrollView *DY778LargestScrollView(UIWindow *window) {
             if (self.cardTapAttempt >= maxAttempts &&
                 now - self.stateSince >= 4) {
                 DY778PatrolLog(self.currentIsLynxCard
-                    ? @"入房超时（5 种方法都试过），继续下一间"
+                    ? @"入房超时（6 种方法都试过），继续下一间"
                     : @"入房超时，继续下一间");
                 self.currentCardView = nil;
                 self.currentCardIdentity = nil;
