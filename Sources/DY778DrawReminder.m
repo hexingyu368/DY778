@@ -84,6 +84,14 @@ static double DRClock(void) { static mach_timebase_info_data_t scale; static dis
 @property(nonatomic,strong) DY778DrawCard *card;
 @property(nonatomic) BOOL keyboardVisible;
 @property(nonatomic) BOOL dismissing;
+// 1.1-48：已轉跳嗰場係「當前」，未開完之前較長倒計時嘅彈窗排隊等；
+// 較短嘅可以插隊，之前嗰場重新排隊。時間用 monotonic 秒，同 remaining: 一致。
+@property(nonatomic,copy) NSString *activeKey;
+@property(nonatomic,copy) NSString *activeAccount;
+@property(nonatomic,copy) NSString *activeName;
+@property(nonatomic) double activeDeadline;
+@property(nonatomic,copy) NSString *lastQueueLog;
+@property(nonatomic,strong) NSMutableDictionary *requeueSuppressUntil;
 + (instancetype)shared;
 - (void)tick;
 - (void)remember:(NSDictionary *)record;
@@ -92,7 +100,7 @@ static double DRClock(void) { static mach_timebase_info_data_t scale; static dis
 + (instancetype)shared { static id v; static dispatch_once_t once; dispatch_once(&once,^{v=[self new];}); return v; }
 - (instancetype)init {
     if ((self=[super init])) {
-        _records=[NSMutableDictionary new]; _monotonic=[NSMutableDictionary new];
+        _records=[NSMutableDictionary new]; _monotonic=[NSMutableDictionary new]; _requeueSuppressUntil=[NSMutableDictionary new];
         double now=NSDate.date.timeIntervalSince1970,mono=DRClock();
         id saved=[DY778Preferences() objectForKey:@"drawReminders.records"];
         if ([saved isKindOfClass:NSArray.class]) for (id row in saved) {
@@ -113,6 +121,37 @@ static double DRClock(void) { static mach_timebase_info_data_t scale; static dis
 - (void)save { [DY778Preferences() setObject:self.records.allValues forKey:@"drawReminders.records"]; }
 - (BOOL)enabled:(NSDictionary *)r { return DY778Bool([r[@"kind"] stringByAppendingString:@".drawReminder"]); }
 - (double)remaining:(NSString *)key { return [self.monotonic[key] doubleValue]-DRClock(); }
+- (void)clearActive {
+    self.activeKey=nil; self.activeAccount=nil; self.activeName=nil; self.activeDeadline=0; self.lastQueueLog=nil;
+}
+- (void)requeue:(NSString *)key {
+    // 插隊時之前嗰場未開獎，shown 重置返未提醒，開完短嗰場再跳返去。
+    // 轉跳途中畫面仲喺舊房，suppress 幾秒，免 tick 當「已喺房」標 shown 食咗排隊。
+    NSDictionary *r=self.records[key]; if (!r || [self remaining:key]<=0) return;
+    NSMutableDictionary *row=[r mutableCopy]; row[@"shown"]=@NO; self.records[key]=row;
+    self.requeueSuppressUntil[key]=@(DRClock()+5); [self save];
+}
+- (NSString *)queueText:(NSArray<NSString *> *)keys {
+    NSMutableArray *parts=[NSMutableArray new];
+    if (self.activeKey.length) {
+        double left=self.activeDeadline-DRClock();
+        [parts addObject:[NSString stringWithFormat:@"當前 %@（%@）", self.activeName.length ? self.activeName : @"直播間",
+            left>0 ? [NSString stringWithFormat:@"剩 %.0f 秒",left] : @"開獎中"]];
+    }
+    NSUInteger index=1;
+    for (NSString *key in keys) {
+        NSDictionary *r=self.records[key];
+        [parts addObject:[NSString stringWithFormat:@"%lu. %@（剩 %.0f 秒）",(unsigned long)index++,
+            [r[@"name"] length] ? r[@"name"] : @"直播間",MAX(0,[self remaining:key])]];
+    }
+    return [parts componentsJoinedByString:@" → "];
+}
+- (void)logQueue:(NSArray<NSString *> *)keys reason:(NSString *)reason {
+    NSString *signature=[NSString stringWithFormat:@"%@|%@",self.activeKey ?: @"",[keys componentsJoinedByString:@","]];
+    if ([signature isEqual:self.lastQueueLog]) return;
+    self.lastQueueLog=signature;
+    DY778LuckyFilterLog([NSString stringWithFormat:@"[巡房] 開獎彈窗排隊（%@）：%@",reason,[self queueText:keys]]);
+}
 - (void)keyboard:(NSNotification *)n { self.keyboardVisible=[n.name isEqual:UIKeyboardWillShowNotification]; }
 - (void)changed:(NSNotification *)n { dispatch_async(dispatch_get_main_queue(),^{ [self tick]; }); }
 - (void)remember:(NSDictionary *)record {
@@ -142,7 +181,15 @@ static double DRClock(void) { static mach_timebase_info_data_t scale; static dis
     [self.card dismissViewControllerAnimated:YES completion:^{
         self.card=nil; self.dismissing=NO;
         if (jump && current && [r[@"account"] isEqual:DY778CurrentAccountID()] && [self remaining:DY778DrawReminderKey(r)]>0) {
-            NSString *issue=DY778NavigateToLiveRoom(r); DY778LuckyFilterLog([NSString stringWithFormat:@"[巡房] 開獎彈窗自動一鍵轉跳%@（%@，剩 %.0f 秒）", issue ? [@"失敗：" stringByAppendingString:issue] : @"已派發", r[@"name"] ?: @"直播間", [self remaining:DY778DrawReminderKey(r)]]); if (issue) DY778Toast(issue);
+            NSString *key=DY778DrawReminderKey(r);
+            NSString *issue=DY778NavigateToLiveRoom(r);
+            if (!issue) {
+                // 轉跳成功先算當前；之後較長倒計時嘅彈窗要等呢場開完。
+                self.activeKey=key; self.activeAccount=r[@"account"];
+                self.activeName=[r[@"name"] length] ? r[@"name"] : @"直播間";
+                self.activeDeadline=[self.monotonic[key] doubleValue]; self.lastQueueLog=nil;
+            }
+            DY778LuckyFilterLog([NSString stringWithFormat:@"[巡房] 開獎彈窗自動一鍵轉跳%@（%@，剩 %.0f 秒）", issue ? [@"失敗：" stringByAppendingString:issue] : @"已派發", r[@"name"] ?: @"直播間", [self remaining:key]]); if (issue) DY778Toast(issue);
         }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(.4*NSEC_PER_SEC)),dispatch_get_main_queue(),^{[self tick];});
     }];
@@ -165,18 +212,32 @@ static double DRClock(void) { static mach_timebase_info_data_t scale; static dis
     NSMutableArray *due=[NSMutableArray new]; BOOL pending=NO;
     for (NSString *key in self.records.allKeys) {
         NSDictionary *r=self.records[key]; double remaining=[self remaining:key];
-        if (remaining<=0 || ![r[@"account"] isEqual:account] || ![self enabled:r]) { [self.records removeObjectForKey:key]; [self.monotonic removeObjectForKey:key]; dirty=YES; continue; }
+        if ([self.requeueSuppressUntil[key] doubleValue]<=DRClock()) [self.requeueSuppressUntil removeObjectForKey:key];
+        if (remaining<=0 || ![r[@"account"] isEqual:account] || ![self enabled:r]) { [self.records removeObjectForKey:key]; [self.monotonic removeObjectForKey:key]; [self.requeueSuppressUntil removeObjectForKey:key]; dirty=YES; continue; }
         if (![r[@"shown"] boolValue]) {
             BOOL dueNow=DY778DrawReminderDueWithLead(r,account,[r[@"deadline"] doubleValue]-remaining,[DY778Preferences() objectForKey:[r[@"kind"] stringByAppendingString:@".drawReminderSeconds"]]);
-            if (active && dueNow && DY778LiveToolsIsRoomVisible(r[@"room"])) {
+            BOOL requeued=[self.requeueSuppressUntil[key] doubleValue]>DRClock();
+            if (active && dueNow && !requeued && DY778LiveToolsIsRoomVisible(r[@"room"])) {
                 NSMutableDictionary *seen=[r mutableCopy]; seen[@"shown"]=@YES; self.records[key]=seen; dirty=YES;
             } else { pending=YES; if (dueNow) [due addObject:key]; }
         }
     }
     if (dirty) [self save];
+    // 隊列永遠按開獎時間排：最早開獎先跳。
+    [due sortUsingComparator:^NSComparisonResult(NSString *a,NSString *b){return [self.monotonic[a] compare:self.monotonic[b]];}];
+    if (self.activeKey.length && (![self.activeAccount isEqual:account] ||
+        (!self.records[self.activeKey] && DRClock()<self.activeDeadline))) [self clearActive];
     if (self.card) {
         NSString *key=DY778DrawReminderKey(self.card.record);
         if (!active || !self.records[key] || [self remaining:key]<=0 || DY778LiveToolsIsRoomVisible(self.card.record[@"room"])) [self close:NO];
+        else if (!self.dismissing && due.count && ![due.firstObject isEqual:key] &&
+                 [self.monotonic[due.firstObject] doubleValue]<[self.monotonic[key] doubleValue]-0.5) {
+            // 彈窗出咗但未跳，後面有更早開獎嘅：短嘅先，呢張重新排隊。
+            NSMutableArray *queue=[due mutableCopy]; [queue addObject:key];
+            [queue sortUsingComparator:^NSComparisonResult(NSString *a,NSString *b){return [self.monotonic[a] compare:self.monotonic[b]];}];
+            [self logQueue:queue reason:@"有更早開獎，短嘅先跳，呢張重新排隊"];
+            [self requeue:key]; [self close:NO];
+        }
         else if (!self.dismissing) { [self.card updateRemaining:[self remaining:key]];
             // 1.1-47：彈窗一出現就自動撳綠色一键跳转直播间，唔等用戶，
             // 唔受巡房/超級福袋開關限制（任何畫面每秒 tick 都行到呢度）。
@@ -185,9 +246,32 @@ static double DRClock(void) { static mach_timebase_info_data_t scale; static dis
     }
     if (!active || (!pending && !self.card)) { [self.timer invalidate]; self.timer=nil; return; }
     [self armTimer];
-    if (self.card || !due.count || ![self canPresent:DY778TopController()]) return;
-    [due sortUsingComparator:^NSComparisonResult(NSString *a,NSString *b){return [self.monotonic[a] compare:self.monotonic[b]];}];
-    NSString *key=due.firstObject; NSMutableDictionary *r=[self.records[key] mutableCopy];
+    if (self.card || !due.count) return;
+    NSString *key=due.firstObject; BOOL queueLogged=NO;
+    if (self.activeKey.length && ![key isEqual:self.activeKey]) {
+        double now=DRClock(),candidateDeadline=[self.monotonic[key] doubleValue];
+        if (candidateDeadline<self.activeDeadline-0.5 && now<self.activeDeadline) {
+            // 後彈出但倒計時短過當前：短嘅先跳，當前重新排隊等短嗰場開完再返。
+            NSString *previous=self.activeKey;
+            [self clearActive];
+            NSMutableArray *queue=[due mutableCopy]; [queue addObject:previous];
+            [queue sortUsingComparator:^NSComparisonResult(NSString *a,NSString *b){return [self.monotonic[a] compare:self.monotonic[b]];}];
+            [self logQueue:queue reason:@"後彈出但更早開獎，短嘅先跳，當前重新排隊"]; queueLogged=YES;
+            [self requeue:previous];
+            // requeue 令 previous 下一 tick 入 due；今次先跳最早嗰張。
+        } else if (now<self.activeDeadline || (now<self.activeDeadline+3 && candidateDeadline-now>4)) {
+            // 後彈出倒計時較長：等當前開完（開獎後留 3 秒睇結果）先跳；
+            // 若下一場得返 <=4 秒就放行，免等到佢都開埋。
+            [self logQueue:due reason:@"等當前福袋開完先跳"];
+            return;
+        } else {
+            DY778LuckyFilterLog([NSString stringWithFormat:@"[巡房] 當前福袋已開完（%@），跳下一場排隊彈窗",self.activeName ?: @"直播間"]);
+            [self clearActive];
+        }
+    } else if (self.activeKey.length && DRClock()>=self.activeDeadline+3) [self clearActive];
+    if (due.count>1 && !queueLogged) [self logQueue:due reason:@"按開獎時間排隊，最早先跳"];
+    if (![self canPresent:DY778TopController()]) return;
+    NSMutableDictionary *r=[self.records[key] mutableCopy];
     if (DY778LiveToolsIsRoomVisible(r[@"room"])) return;
     DY778DrawCard *card=[DY778DrawCard new]; card.record=r; card.modalPresentationStyle=UIModalPresentationOverFullScreen; card.modalTransitionStyle=UIModalTransitionStyleCrossDissolve;
     __weak typeof(self) weak=self; card.choice=^(BOOL jump){[weak close:jump];}; self.card=card;
