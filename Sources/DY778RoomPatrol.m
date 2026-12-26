@@ -2533,6 +2533,64 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
     }
     return NO;
 }
+
+// 開獎彈窗綠色掣直掃（1.1-47）：真機未巡房時彈窗喺評論頁上面，
+// 舊掃描要先集齊福袋+開獎文案先搵掣，budget 俾大畫面食晒就漏。
+// 改直接掃所有 window 搵文案含「一键跳转直播间」嘅可見 UIControl，
+// 唔受巡房/超級福袋開關限制。回傳掣，windowOut 回所在 window。
+static void DY778FindJumpButtonInView(UIView *view, UIView **found,
+                                      NSInteger *budget) {
+    if (*found || *budget <= 0) return;
+    (*budget)--;
+    if (view.hidden || view.alpha <= 0.05) return;
+    if ([view isKindOfClass:UIControl.class] &&
+        [(UIControl *)view isEnabled]) {
+        for (NSString *text in DY778PatrolTextsOf(view)) {
+            NSString *normalized = DY778JoinNormalizedText(text);
+            if ([normalized containsString:@"一键跳转直播间"] ||
+                [normalized containsString:@"一鍵跳轉直播間"]) {
+                *found = view;
+                return;
+            }
+        }
+    }
+    // 倒序掃子 view：presented 彈窗通常喺最後加入，優先命中。
+    for (UIView *sub in view.subviews.reverseObjectEnumerator) {
+        DY778FindJumpButtonInView(sub, found, budget);
+        if (*found) return;
+    }
+}
+static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
+    if (windowOut) *windowOut = nil;
+    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows)
+            if (!window.hidden && window.alpha > 0.01)
+                [windows addObject:window];
+    }
+    if (!windows.count)
+        [windows addObjectsFromArray:UIApplication.sharedApplication.windows];
+    // key window 同高 level（彈窗）優先。
+    [windows sortUsingComparator:^NSComparisonResult(UIWindow *a, UIWindow *b) {
+        if (a.isKeyWindow != b.isKeyWindow)
+            return a.isKeyWindow ? NSOrderedAscending : NSOrderedDescending;
+        if (a.windowLevel != b.windowLevel)
+            return a.windowLevel > b.windowLevel ? NSOrderedAscending
+                                                 : NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    for (UIWindow *window in windows) {
+        UIView *found = nil;
+        NSInteger budget = 20000;
+        DY778FindJumpButtonInView(window, &found, &budget);
+        if (found && DY778ViewVisibleOnScreen(found, window)) {
+            if (windowOut) *windowOut = window;
+            return found;
+        }
+    }
+    return nil;
+}
 // 非巡房时：超级福袋助手开启就每秒兜底扫描。按钮消失满 5 秒重置限额，
 // 近似「每间房最多 3 次」。
 - (void)standaloneJoinTick {
@@ -2542,20 +2600,42 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
         // 上面、巡房掣係「開始巡房」時都唔撳）。只撳轉跳，唔開巡房；
         // 隔 3 秒重撳防重複派發，彈窗消失即重置。
         {
-            UIWindow *window = DY778ActiveWindow();
-            NSString *context = nil;
-            UIView *popup = window ? DY778FindDrawPopupButton(window,
-                self.button, &context) : nil;
-            if (popup) {
+            // 1.1-47：任何畫面每秒掃綠色一键跳转直播间，唔受巡房/
+            // 超級福袋開關限制；直掃所有 window，舊文案掃描做兜底。
+            UIWindow *window = nil;
+            UIView *popup = DY778FindJumpButtonAnyWindow(&window);
+            NSString *context = popup ? @"一键跳转直播间" : nil;
+            if (!popup) {
+                window = DY778ActiveWindow();
+                popup = window ? DY778FindDrawPopupButton(window,
+                    self.button, &context) : nil;
+            }
+            if (popup && popup != self.button) {
                 NSTimeInterval now = CACurrentMediaTime();
                 if (now - self.lastDrawPopupTapAt >= 3) {
                     self.lastDrawPopupTapAt = now;
-                    BOOL tapped = DY778ClickChain(popup, window,
-                        @"開獎彈窗一鍵轉跳", 6);
+                    CGRect frame = [popup convertRect:popup.bounds
+                                                toView:window];
                     DY778PatrolLog([NSString stringWithFormat:
-                        @"未巡房偵測到福袋開獎彈窗（%@），%@一鍵轉跳直播間",
+                        @"未巡房偵測到開獎彈窗綠色掣（%@ %@ frame=%.0f,%.0f,%.0f,%.0f window=%@），自動撳一鍵轉跳",
                         context ?: @"文案未知",
-                        tapped ? @"已撳" : @"撳唔郁，會重試"]);
+                        NSStringFromClass(popup.class),
+                        frame.origin.x, frame.origin.y,
+                        frame.size.width, frame.size.height,
+                        NSStringFromClass(window.class)]);
+                    BOOL tapped = NO;
+                    if ([popup isKindOfClass:UIControl.class]) {
+                        [(UIControl *)popup sendActionsForControlEvents:
+                            UIControlEventTouchUpInside];
+                        tapped = YES;
+                    }
+                    if (!tapped)
+                        tapped = DY778ClickChain(popup, window,
+                            @"開獎彈窗一鍵轉跳", 6);
+                    DY778PatrolLog([NSString stringWithFormat:
+                        @"開獎彈窗一鍵轉跳點擊%@（%@）",
+                        tapped ? @"已派發" : @"失敗，3 秒後重試",
+                        NSStringFromClass(popup.class)]);
                 }
                 return;
             }

@@ -5,6 +5,7 @@
 #import "DY778Avatar.h"
 #import "DY778LiveRoomContext.h"
 #import "DY778LiveTools.h"
+#import "DY778LuckyFilter.h"
 #include <math.h>
 #include <string.h>
 #include <mach/mach_time.h>
@@ -137,11 +138,11 @@ static double DRClock(void) { static mach_timebase_info_data_t scale; static dis
 }
 - (void)close:(BOOL)jump {
     if (!self.card || self.dismissing) return; self.dismissing=YES;
-    NSDictionary *r=self.card.record; BOOL current=[r[@"account"] isEqual:DY778CurrentAccountID()] && [self enabled:r] && [self remaining:DY778DrawReminderKey(r)]>0;
+    NSDictionary *r=self.card.record; BOOL current=[r[@"account"] isEqual:DY778CurrentAccountID()] && [self remaining:DY778DrawReminderKey(r)]>0; // 1.1-47：自動轉跳唔受巡房/超級福袋/提醒開關限制
     [self.card dismissViewControllerAnimated:YES completion:^{
         self.card=nil; self.dismissing=NO;
-        if (jump && current && [self enabled:r] && [r[@"account"] isEqual:DY778CurrentAccountID()] && [self remaining:DY778DrawReminderKey(r)]>0) {
-            NSString *issue=DY778NavigateToLiveRoom(r); if (issue) DY778Toast(issue);
+        if (jump && current && [r[@"account"] isEqual:DY778CurrentAccountID()] && [self remaining:DY778DrawReminderKey(r)]>0) {
+            NSString *issue=DY778NavigateToLiveRoom(r); DY778LuckyFilterLog([NSString stringWithFormat:@"[巡房] 開獎彈窗自動一鍵轉跳%@（%@，剩 %.0f 秒）", issue ? [@"失敗：" stringByAppendingString:issue] : @"已派發", r[@"name"] ?: @"直播間", [self remaining:DY778DrawReminderKey(r)]]); if (issue) DY778Toast(issue);
         }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(.4*NSEC_PER_SEC)),dispatch_get_main_queue(),^{[self tick];});
     }];
@@ -176,7 +177,11 @@ static double DRClock(void) { static mach_timebase_info_data_t scale; static dis
     if (self.card) {
         NSString *key=DY778DrawReminderKey(self.card.record);
         if (!active || !self.records[key] || [self remaining:key]<=0 || DY778LiveToolsIsRoomVisible(self.card.record[@"room"])) [self close:NO];
-        else [self.card updateRemaining:[self remaining:key]];
+        else if (!self.dismissing) { [self.card updateRemaining:[self remaining:key]];
+            // 1.1-47：彈窗一出現就自動撳綠色一键跳转直播间，唔等用戶，
+            // 唔受巡房/超級福袋開關限制（任何畫面每秒 tick 都行到呢度）。
+            DY778LuckyFilterLog([NSString stringWithFormat:@"[巡房] 偵測到開獎彈窗（%@，剩 %.0f 秒），自動一鍵轉跳直播間", self.card.record[@"name"] ?: @"直播間", [self remaining:key]]);
+            [self close:YES]; }
     }
     if (!active || (!pending && !self.card)) { [self.timer invalidate]; self.timer=nil; return; }
     [self armTimer];
