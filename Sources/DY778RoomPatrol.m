@@ -56,6 +56,10 @@ typedef NS_ENUM(NSInteger, DY778PatrolState) {
 @property(nonatomic) NSTimeInterval roomStayLoggedAt;
 // 本房首次偵測到已參與時間（1.1-45）：參與後等換房間隔就上拉，唔等開獎。
 @property(nonatomic) NSTimeInterval participatedSince;
+// 本房福袋開獎中（1.1-46）：倒計時到 0/開獎彈窗啱啱彈出但未開完，
+// 暫停換房等開獎結束（結果彈窗/狀態結束）先上拉，唔好開獎中途跳走。
+@property(nonatomic) NSTimeInterval drawingWaitSince;
+@property(nonatomic) NSTimeInterval drawingSuppressUntil;
 @property(nonatomic, copy) NSString *currentCardIdentity;
 // 循環巡房（1.1-41）：記低巡過嘅主播名（pref luckyFilter.patrolRooms），
 // 上拉到盡頭（失敗/主播名唔變）就捲返頂/重新搜尋，循環返之前嘅房。
@@ -1514,6 +1518,42 @@ static UIView *DY778FindDrawResultCloseButton(UIWindow *window, UIView *exclude,
     }
     return nil;
 }
+// ---- 本房開獎中偵測（1.1-46）----
+// 真機：福袋倒計時 0 秒剛彈「開獎中」未開完，巡房就上拉跳去下一間。
+// 認畫面/狀態文案（開獎中/即將開獎/倒計時 0）同剩餘秒數 0；
+// 回文案摘錄做 log，冇就回 nil。結果彈窗同狀態結束由呼叫方放行。
+static BOOL DY778DrawingText(NSString *text) {
+    if (!text.length) return NO;
+    NSString *compact = [text stringByReplacingOccurrencesOfString:@" "
+                                                        withString:@""];
+    for (NSString *phrase in @[@"开奖中", @"開獎中", @"正在开奖",
+                               @"正在開獎", @"即将开奖", @"即將開獎",
+                               @"马上开奖", @"馬上開獎", @"倒计时0秒",
+                               @"倒計時0秒", @"倒计时00:00",
+                               @"倒計時00:00", @"还剩0秒", @"還剩0秒",
+                               @"剩余0秒", @"剩餘0秒", @"0秒开奖",
+                               @"0秒開獎"])
+        if ([compact containsString:phrase]) return YES;
+    return NO;
+}
+static NSString *DY778DrawingContext(UIWindow *window, NSString *lucky,
+                                     NSString *superLucky,
+                                     double normalRemaining,
+                                     double superRemaining) {
+    if (DY778DrawingText(lucky)) return lucky;
+    if (DY778DrawingText(superLucky)) return superLucky;
+    if ((normalRemaining >= 0 && normalRemaining <= 0.5) ||
+        (superRemaining >= 0 && superRemaining <= 0.5))
+        return @"福袋倒計時 0 秒";
+    if (!window) return nil;
+    NSMutableArray<NSString *> *texts = [NSMutableArray array];
+    NSInteger budget = 6000;
+    DY778CollectVisibleTexts(window, window, texts, &budget);
+    for (NSString *text in texts)
+        if (DY778DrawingText(text))
+            return text.length > 60 ? [text substringToIndex:60] : text;
+    return nil;
+}
 // 放大鏡/搜索入口：label 含搜索/search，優先頂部最右；冇 label 就用右上按鈕兜底。
 static UIView *DY778FindSearchEntry(UIWindow *window, UIView *exclude) {
     NSArray<UIView *> *candidates = DY778PatrolFind(window, ^BOOL(NSString *text) {
@@ -2093,6 +2133,8 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
     self.sameAnchorTicks = 0;
     self.lastCycleAt = 0;
     self.drawWait = NO;
+    self.drawingWaitSince = 0;
+    self.drawingSuppressUntil = 0;
     self.drawPopupTapCount = 0;
     self.drawSawActive = NO;
     self.drawResultCloseTapCount = 0;
@@ -2377,6 +2419,9 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
         self.roomNoLuckyLogged = NO; self.roomExitMissTicks = 0;
         self.roomFilterLogKey = nil; self.roomStayReason = nil;
         self.roomStayLoggedAt = 0;
+        self.participatedSince = 0;
+        self.drawingWaitSince = 0;
+        self.drawingSuppressUntil = 0;
         self.roomsVisited++;
         self.roomSince = now + 3;
         self.stateSince = now;
@@ -2400,6 +2445,8 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
     self.state = DY778PatrolIdle;
     self.inRoomMode = NO;
     self.drawWait = NO;
+    self.drawingWaitSince = 0;
+    self.drawingSuppressUntil = 0;
     self.drawPopupTapCount = 0;
     self.drawSawActive = NO;
     self.drawResultCloseTapCount = 0;
@@ -2718,6 +2765,8 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
         waited, lucky.length ? lucky : @"未知",
         superLucky.length ? superLucky : @"未知"]);
     self.drawWait = NO;
+    self.drawingWaitSince = 0;
+    self.drawingSuppressUntil = 0;
     self.drawPopupTapCount = 0;
     self.drawSawActive = NO;
     self.drawResultCloseTapCount = 0;
@@ -2948,6 +2997,8 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
             // 留低等符合嗰邊，唔好白白走咗。
             BOOL filterLeave = NO;
             BOOL superFilterBlocked = NO;
+            double normalRemaining = -999;
+            double superRemaining = -999;
             NSString *filterWaitReason = nil;
             // 上拉後 2 秒轉場（roomSince 未到）唔評估，免上一間資料未清就誤跳。
             if (self.inRoomMode && now >= self.roomSince) {
@@ -2963,6 +3014,7 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
                 BOOL passSide = NO;
                 NSDictionary *normalInfo = DY778LuckyFilterInfo();
                 if (normalInfo) {
+                    normalRemaining = [normalInfo[@"remaining"] doubleValue];
                     self.luckySeen = YES;
                     if (!normalPartEarly && !normalEndedEarly) {
                         NSDictionary *filter = DY778LuckyFilterEvaluate(
@@ -2986,6 +3038,7 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
                 }
                 NSDictionary *superInfo = DY778SuperLuckyFilterInfo();
                 if (superInfo) {
+                    superRemaining = [superInfo[@"remaining"] doubleValue];
                     self.superSeen = YES;
                     if (!superPartEarly && !superEndedEarly) {
                         NSDictionary *filter = DY778LuckyFilterEvaluate(
@@ -3162,11 +3215,56 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
                 anyParticipated && allDoneInRoom && participatedIntervalDone;
             if (self.inRoomMode && elapsed < stay && !filterLeave &&
                 !participatedLeave) shouldLeave = NO;
+            // 本房開獎中暫停換房（1.1-46）：倒計時 0/開獎中/即將開獎
+            // 未開完唔上拉，等結果彈窗（handleDrawPopup 關閉恢復）或
+            // 狀態結束先走；文案殘留唔消失就 90 秒兜底放行，唔停死。
+            NSString *drawingContext = nil;
+            BOOL drawingEnded = (normalEnded || superEnded) &&
+                !normalParticipated && !superParticipated;
+            if (!drawingEnded && now >= self.drawingSuppressUntil) {
+                if (!self.inRoomMode) {
+                    NSDictionary *normalInfo = DY778LuckyFilterInfo();
+                    NSDictionary *superInfo = DY778SuperLuckyFilterInfo();
+                    if (normalInfo)
+                        normalRemaining = [normalInfo[@"remaining"] doubleValue];
+                    if (superInfo)
+                        superRemaining = [superInfo[@"remaining"] doubleValue];
+                }
+                drawingContext = DY778DrawingContext(
+                    DY778ActiveWindow(), lucky, superLucky,
+                    normalRemaining, superRemaining);
+            }
+            if (drawingContext.length) {
+                if (self.drawingWaitSince <= 0) {
+                    self.drawingWaitSince = now;
+                    DY778PatrolLog([NSString stringWithFormat:
+                        @"偵測到福袋開獎中（%@），暫停換房等開獎結束（普通：%@；超級：%@）",
+                        drawingContext, lucky ?: @"未知",
+                        superLucky ?: @"未知"]);
+                    [self setStatus:@"福袋開獎中，暫停換房"];
+                }
+                if (now - self.drawingWaitSince >= 90) {
+                    DY778PatrolLog(@"開獎中文案等咗 90 秒未消失，兜底放行換房");
+                    self.drawingWaitSince = 0;
+                    self.drawingSuppressUntil = now + 60;
+                    drawingContext = nil;
+                } else {
+                    shouldLeave = NO;
+                }
+            } else if (self.drawingWaitSince > 0) {
+                DY778PatrolLog([NSString stringWithFormat:
+                    @"開獎已結束/開獎中文案消失，恢復換房（等咗 %.0f 秒，普通：%@；超級：%@）",
+                    now - self.drawingWaitSince, lucky ?: @"未知",
+                    superLucky ?: @"未知"]);
+                self.drawingWaitSince = 0;
+            }
             if (self.inRoomMode && !shouldLeave) {
                 NSInteger remainNormal = DY778PatrolRemainingSeconds(lucky);
                 NSInteger remainSuper = DY778PatrolRemainingSeconds(superLucky);
                 NSInteger remain = MAX(remainNormal, remainSuper);
-                NSString *reason = anyParticipated && !participatedIntervalDone ?
+                NSString *reason = drawingContext.length ?
+                    @"福袋開獎中，等開獎結束/結果彈窗先上拉" :
+                    anyParticipated && !participatedIntervalDone ?
                     [NSString stringWithFormat:@"已參與，等換房間隔%.0f秒後上拉", switchInterval] :
                     filterWaitReason.length ? filterWaitReason :
                     elapsed < stay ? [NSString stringWithFormat:@"未滿最少停留%.0f秒", stay] :
@@ -3209,6 +3307,8 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
                     self.roomStayReason = nil;
                     self.roomStayLoggedAt = 0;
                     self.participatedSince = 0;
+                    self.drawingWaitSince = 0;
+                    self.drawingSuppressUntil = 0;
                     // 畀 2 秒轉場，之後先開始計 10 秒偵測窗。
                     self.roomSince = now + 2;
                     self.stateSince = now;
