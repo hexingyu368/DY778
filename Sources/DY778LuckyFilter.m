@@ -111,3 +111,14 @@ void DY778LuckyFilterLog(NSString *message) {
     while (log.count > 100) [log removeObjectAtIndex:0];
     [prefs setObject:[log copy] forKey:@"luckyFilter.log"];
 }
+
+static BOOL DY778ManualJoinMode;
+BOOL DY778ManualJoinModeActive(void) { return DY778ManualJoinMode; }
+void DY778SetManualJoinModeActive(BOOL active) {
+    if (DY778ManualJoinMode == active) return;
+    DY778ManualJoinMode = active;
+    DY778LuckyFilterLog(active
+        ? @"手動參與模式開啟（巡房）：接口自動參與停用，改模仿手動開福袋面板點參與"
+        : @"手動參與模式關閉（巡房停止）：接口自動參與恢復");
+}
+

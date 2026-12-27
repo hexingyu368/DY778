@@ -170,6 +170,15 @@ static NSDictionary *SLADetail(NSDictionary *response) {
     return plan;
 }
 - (NSDictionary *)command:(NSString *)operation taskID:(NSString *)taskID body:(NSDictionary *)body now:(NSTimeInterval)now {
+    // 手動參與模式（1.1-51，巡房中）：參與類接口命令（評論/入團/
+    // 觀看/報名）停用唔搶先，改由巡房模仿手動開面板點一鍵參與；
+    // detail 只讀查詢照常，畀篩選/狀態用。唔記 attempts，巡房停咗
+    // 之後接口可以照常參與。
+    if (DY778ManualJoinModeActive() && ![operation isEqual:@"detail"]) {
+        _nextWakeTime=now+5;
+        [self status:@"waiting" text:@"巡房手動參與模式：等巡房模仿手動打開福袋面板點參與，接口唔搶先"];
+        return nil;
+    }
     NSMutableDictionary *r=[self record];
     NSString *actionKey=taskID.length ? [operation stringByAppendingFormat:@":%@",taskID] : operation;
     if (![operation isEqual:@"detail"]) {

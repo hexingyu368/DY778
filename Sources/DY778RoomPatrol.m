@@ -64,6 +64,18 @@ typedef NS_ENUM(NSInteger, DY778PatrolState) {
 // 一鍵參與按鈕首次出現時間（1.1-50）：面板打開等幾秒先點，
 // 模仿手動；太快點/切房連續參與多間會打唔開。
 @property(nonatomic) NSTimeInterval joinButtonSeenAt;
+// 手動開福袋面板參與（1.1-51）：巡房入房見左上福袋入口等 4 秒
+// 模仿手動點開面板，再等一鍵參與/立即參與出現點參與，之後關面板。
+// 接口自動參與巡房期間停用（DY778ManualJoinModeActive），唔搶先
+// 觸發「活动太火爆了」。manualDone=本房手動流程完成/放棄，可換房。
+@property(nonatomic) NSTimeInterval manualEntrySeenAt;
+@property(nonatomic) NSInteger manualEntryTapCount;
+@property(nonatomic) NSTimeInterval lastManualEntryTapAt;
+@property(nonatomic) BOOL manualPanelLogged;
+@property(nonatomic) BOOL manualJoined;
+@property(nonatomic) BOOL manualDone;
+@property(nonatomic) NSInteger manualCloseTapCount;
+@property(nonatomic) NSTimeInterval lastManualCloseTapAt;
 // 本房福袋開獎中（1.1-46）：倒計時到 0/開獎彈窗啱啱彈出但未開完，
 // 暫停換房等開獎結束（結果彈窗/狀態結束）先上拉，唔好開獎中途跳走。
 @property(nonatomic) NSTimeInterval drawingWaitSince;
@@ -2118,6 +2130,8 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
         NSCharacterSet.whitespaceAndNewlineCharacterSet];
 }
 - (void)beginPatrolWithList:(UIScrollView *)list {
+    DY778SetManualJoinModeActive(YES);
+    [self resetManualJoin];
     self.listView = list;
     self.listController = DY778TopController();
     self.state = DY778PatrolPick;
@@ -2171,6 +2185,8 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
     // 已喺直播間（有「退出直播」）：入房巡邏，唔使搜尋/撳卡，
     // 直接偵測福袋，冇就等 10 秒再查、仲冇上拉刷下一間。
     if (DY778FindExitLiveButton(window, self.button)) {
+        DY778SetManualJoinModeActive(YES);
+        [self resetManualJoin];
         self.inRoomMode = YES;
         self.luckySeen = NO;
         self.superSeen = NO;
@@ -2204,6 +2220,8 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
         return;
     }
     // 自動搜索流程由 tick 狀態機行，每步等最多 5 秒重試。
+    DY778SetManualJoinModeActive(YES);
+    [self resetManualJoin];
     self.state = DY778PatrolSearchOpen;
     self.stateSince = CACurrentMediaTime();
     [self setStatus:[NSString stringWithFormat:@"自动搜索「%@」中", keyword]];
@@ -2426,6 +2444,7 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
         self.luckySeen = NO; self.superSeen = NO;
         self.joinTapCount = 0;
         self.joinButtonSeenAt = 0; self.lastJoinTapAt = 0;
+        [self resetManualJoin];
         self.roomNoLuckyLogged = NO; self.roomExitMissTicks = 0;
         self.roomFilterLogKey = nil; self.roomStayReason = nil;
         self.roomStayLoggedAt = 0;
@@ -2452,6 +2471,8 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
 }
 - (void)stopWithReason:(NSString *)reason {
     if (self.state == DY778PatrolIdle) return;
+    DY778SetManualJoinModeActive(NO);
+    [self resetManualJoin];
     self.state = DY778PatrolIdle;
     self.inRoomMode = NO;
     self.drawWait = NO;
@@ -2499,6 +2520,228 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
     DY778PatrolLog([NSString stringWithFormat:
         @"上拉加载更多（%@，第 %ld 轮）",
         NSStringFromClass(scroll.class), (long)self.scrollRounds]);
+}
+
+// 左上福袋入口（1.1-51）：文案含「福袋免费抽/福袋免費抽/待参与」
+// 或福袋+倒計時，位置限左上（x<半屏、y<320），免撳到其他福袋文案。
+static UIView *DY778FindLuckyEntry(UIWindow *window, UIView *exclude,
+                                   NSString **labelOut) {
+    if (labelOut) *labelOut = nil;
+    NSArray<UIView *> *candidates = DY778PatrolFind(window,
+        ^BOOL(NSString *text) {
+            NSString *normalized = DY778JoinNormalizedText(text);
+            if ([normalized containsString:@"一键参与"] ||
+                [normalized containsString:@"一鍵參與"] ||
+                [normalized containsString:@"立即参与"] ||
+                [normalized containsString:@"立即參與"] ||
+                [normalized containsString:@"已参与"] ||
+                [normalized containsString:@"已參與"])
+                return NO;
+            if ([normalized containsString:@"福袋免费抽"] ||
+                [normalized containsString:@"福袋免費抽"] ||
+                [normalized containsString:@"待参与"] ||
+                [normalized containsString:@"待參與"])
+                return YES;
+            return [normalized containsString:@"福袋"] &&
+                DY778PatrolRemainingSeconds(normalized) >= 0;
+        });
+    for (UIView *candidate in candidates) {
+        if (candidate == exclude) continue;
+        if ([NSStringFromClass(candidate.class) hasPrefix:@"DY778"])
+            continue;
+        CGRect frame = [candidate convertRect:candidate.bounds
+                                       toView:window];
+        if (frame.origin.x > window.bounds.size.width * 0.5 ||
+            frame.origin.y > 320 || frame.size.width > 260 ||
+            frame.size.height > 120)
+            continue;
+        if (labelOut)
+            *labelOut = candidate.accessibilityLabel ?:
+                DY778PatrolTextsOf(candidate).firstObject ?: @"";
+        return candidate;
+    }
+    return nil;
+}
+// 面板關閉掣（×/关闭）：細掣、喺畫面上半，唔撳付費/參與掣。
+static UIView *DY778FindPanelCloseButton(UIWindow *window,
+                                         UIView *exclude) {
+    NSArray<UIView *> *candidates = DY778PatrolFind(window,
+        ^BOOL(NSString *text) {
+            NSString *normalized = DY778JoinNormalizedText(text);
+            return [normalized isEqual:@"×"] ||
+                [normalized isEqual:@"✕"] ||
+                [normalized containsString:@"关闭"] ||
+                [normalized containsString:@"關閉"] ||
+                [normalized.lowercaseString isEqual:@"close"];
+        });
+    for (UIView *candidate in candidates) {
+        if (candidate == exclude) continue;
+        CGRect frame = [candidate convertRect:candidate.bounds
+                                       toView:window];
+        if (frame.origin.y < 60 ||
+            frame.origin.y > window.bounds.size.height * 0.6 ||
+            frame.size.width > 90 || frame.size.height > 90)
+            continue;
+        return candidate;
+    }
+    return nil;
+}
+// 畫面有冇插件自己嘅福袋面板（截圖「关闭弹窗不影响自动参与」），
+// 佢會擋住官方入口，手動流程前先關咗佢。
+static BOOL DY778PluginLuckyPanelVisible(UIWindow *window) {
+    NSMutableArray<NSString *> *texts = [NSMutableArray array];
+    NSInteger budget = 6000;
+    DY778CollectVisibleTexts(window, window, texts, &budget);
+    for (NSString *text in texts)
+        if ([text containsString:@"关闭弹窗不影响自动参与"] ||
+            [text containsString:@"關閉彈窗不影響自動參與"])
+            return YES;
+    return NO;
+}
+
+- (void)resetManualJoin {
+    self.manualEntrySeenAt = 0;
+    self.manualEntryTapCount = 0;
+    self.lastManualEntryTapAt = 0;
+    self.manualPanelLogged = NO;
+    self.manualJoined = NO;
+    self.manualDone = NO;
+    self.manualCloseTapCount = 0;
+    self.lastManualCloseTapAt = 0;
+}
+// 手動參與每 tick（1.1-51，入房巡邏）：見入口等 4 秒點開面板；
+// 面板一鍵參與由 scanJoinButton 等 4 秒點；點完等 2 秒關面板。
+// joinPresent=面板參與掣在屏；blocked=篩選唔符合/已跳過，唔開面板。
+// 每步 log 派發同效果（面板開咗/參與掣消失/狀態已參與）。
+- (void)manualJoinTick:(NSTimeInterval)now joinPresent:(BOOL)joinPresent
+               blocked:(BOOL)blocked participated:(BOOL)participated
+                 lucky:(NSString *)lucky superLucky:(NSString *)superLucky {
+    UIWindow *window = DY778ActiveWindow();
+    if (!window || self.manualDone) return;
+    // 插件自己面板擋住：先關，唔好同官方入口混淆。
+    if (!joinPresent && self.joinTapCount == 0 &&
+        DY778PluginLuckyPanelVisible(window)) {
+        if (now - self.lastManualCloseTapAt >= 3 &&
+            self.manualCloseTapCount < 3) {
+            UIView *close = DY778FindPanelCloseButton(window, self.button);
+            self.manualCloseTapCount++;
+            self.lastManualCloseTapAt = now;
+            BOOL tapped = close &&
+                DY778ClickChain(close, window, @"關插件福袋面板", 6);
+            DY778PatrolLog([NSString stringWithFormat:
+                @"手動參與：插件福袋面板擋住入口，撳×關閉第 %ld 次（%@，派發%@）",
+                (long)self.manualCloseTapCount,
+                close ? NSStringFromClass(close.class) : @"搵唔到×",
+                tapped ? @"成功" : @"失敗"]);
+            if (tapped) self.manualCloseTapCount = 0;
+        }
+        return;
+    }
+    if (joinPresent) {
+        if (!self.manualPanelLogged) {
+            self.manualPanelLogged = YES;
+            DY778PatrolLog([NSString stringWithFormat:
+                @"手動參與：福袋面板已打開（一鍵參與/立即參與在屏，入口點咗 %ld 次），等 %.0f 秒點參與",
+                (long)self.manualEntryTapCount, DY778JoinSettleSeconds]);
+        }
+        // 點完參與等 2 秒確認先關面板；參與掣仲在屏先要關。
+        if (self.joinTapCount > 0 &&
+            now - self.lastJoinTapAt >= 2 &&
+            now - self.lastManualCloseTapAt >= 3 &&
+            self.manualCloseTapCount < 3) {
+            UIView *close = DY778FindPanelCloseButton(window, self.button);
+            self.manualCloseTapCount++;
+            self.lastManualCloseTapAt = now;
+            BOOL tapped = close &&
+                DY778ClickChain(close, window, @"關福袋面板", 6);
+            DY778PatrolLog([NSString stringWithFormat:
+                @"手動參與：已點參與，等咗確認，撳×關面板第 %ld 次（%@，派發%@；普通：%@；超級：%@）",
+                (long)self.manualCloseTapCount,
+                close ? NSStringFromClass(close.class) : @"搵唔到×",
+                tapped ? @"成功" : @"失敗",
+                lucky ?: @"未知", superLucky ?: @"未知"]);
+        }
+        return;
+    }
+    // 面板參與掣消失：點過參與就當手動流程完成（效果以狀態為準）。
+    if (self.joinTapCount > 0) {
+        self.manualJoined = YES;
+        self.manualDone = YES;
+        DY778PatrolLog([NSString stringWithFormat:
+            @"手動參與：參與掣已消失，面板已關/任務達成（點參與 %ld 次；普通：%@；超級：%@），等確認後換房",
+            (long)self.joinTapCount, lucky ?: @"未知",
+            superLucky ?: @"未知"]);
+        return;
+    }
+    if (blocked || participated) return;
+    NSString *label = nil;
+    UIView *entry = DY778FindLuckyEntry(window, self.button, &label);
+    if (!entry) {
+        // 見過入口又消失（可能面板開咗但參與掣未出/已參與）：
+        // 等 10 秒都冇面板就放棄本房，唔停死喺度；順手關面板
+        // 免擋住上拉。
+        if (self.manualEntryTapCount > 0 &&
+            now - self.lastManualEntryTapAt >= 10) {
+            self.manualDone = YES;
+            UIView *close = DY778FindPanelCloseButton(window, self.button);
+            BOOL closed = close &&
+                DY778ClickChain(close, window, @"關福袋面板（放棄）", 6);
+            DY778PatrolLog([NSString stringWithFormat:
+                @"手動參與：點入口 %ld 次後 10 秒未見參與面板，放棄本房換下一間（關面板%@；普通：%@；超級：%@）",
+                (long)self.manualEntryTapCount,
+                closed ? @"已派發" : @"搵唔到×/失敗",
+                lucky ?: @"未知", superLucky ?: @"未知"]);
+            return;
+        }
+        // 狀態話有福袋但一直搵唔到左上入口：等滿停留+15 秒放棄，
+        // 唔好等到 180 秒上限先換房。
+        double staySeconds = DY778Number(@"luckyFilter.staySeconds");
+        if (staySeconds < 1) staySeconds = 10;
+        if (self.manualEntrySeenAt <= 0 && self.joinTapCount == 0 &&
+            now - self.roomSince >= staySeconds + 15 &&
+            ([lucky containsString:@"福袋"] ||
+             [superLucky containsString:@"福袋"])) {
+            self.manualDone = YES;
+            DY778PatrolLog([NSString stringWithFormat:
+                @"手動參與：狀態有福袋但搵唔到左上福袋入口（等咗 %.0f 秒），放棄本房換下一間（普通：%@；超級：%@）",
+                now - self.roomSince, lucky ?: @"未知",
+                superLucky ?: @"未知"]);
+        }
+        return;
+    }
+    if (self.manualEntrySeenAt <= 0) {
+        self.manualEntrySeenAt = now;
+        CGRect frame = [entry convertRect:entry.bounds toView:window];
+        DY778PatrolLog([NSString stringWithFormat:
+            @"手動參與：見到左上福袋入口「%@」（%@ frame=%.0f,%.0f,%.0f,%.0f），等 %.0f 秒模仿手動點開面板",
+            label ?: @"", NSStringFromClass(entry.class),
+            frame.origin.x, frame.origin.y,
+            frame.size.width, frame.size.height,
+            DY778JoinSettleSeconds]);
+        return;
+    }
+    if (now - self.manualEntrySeenAt < DY778JoinSettleSeconds) return;
+    if (self.manualEntryTapCount >= 3) {
+        if (now - self.lastManualEntryTapAt >= 10) {
+            self.manualDone = YES;
+            UIView *close = DY778FindPanelCloseButton(window, self.button);
+            BOOL closed = close &&
+                DY778ClickChain(close, window, @"關福袋面板（放棄）", 6);
+            DY778PatrolLog([NSString stringWithFormat:
+                @"手動參與：入口點咗 3 次面板都未開，放棄本房換下一間（關面板%@）",
+                closed ? @"已派發" : @"搵唔到×/失敗"]);
+        }
+        return;
+    }
+    if (now - self.lastManualEntryTapAt < 4) return;
+    self.manualEntryTapCount++;
+    self.lastManualEntryTapAt = now;
+    BOOL tapped = DY778ClickChain(entry, window, @"福袋入口", 8);
+    DY778PatrolLog([NSString stringWithFormat:
+        @"手動參與：已等夠 %.0f 秒，點福袋入口第 %ld/3 次「%@」（%@，派發%@），等面板打開",
+        DY778JoinSettleSeconds, (long)self.manualEntryTapCount,
+        label ?: @"", NSStringFromClass(entry.class),
+        tapped ? @"成功" : @"失敗"]);
 }
 
 // 扫描并按限额点击一键参与按钮。present 回报面板按钮是否在屏
@@ -2886,6 +3129,7 @@ static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
     self.joinTapCount = 0;
     self.joinButtonSeenAt = 0;
     self.lastJoinTapAt = 0;
+    [self resetManualJoin];
     self.roomNoLuckyLogged = NO;
     self.roomExitMissTicks = 0;
     self.roomFilterLogKey = nil;
@@ -2954,6 +3198,7 @@ static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
                 self.joinTapCount = 0;
                 self.joinButtonSeenAt = 0;
                 self.lastJoinTapAt = 0;
+                [self resetManualJoin];
                 self.currentCardView = card;
                 self.currentCardIdentity = identity;
                 self.currentIsLynxCard = YES;
@@ -2991,6 +3236,7 @@ static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
                 self.joinTapCount = 0;
                 self.joinButtonSeenAt = 0;
                 self.lastJoinTapAt = 0;
+                [self resetManualJoin];
                 self.currentCardView = cell;
                 self.currentCardIdentity = identity;
                 self.currentIsLynxCard = NO;
@@ -3153,6 +3399,8 @@ static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
             // 留低等符合嗰邊，唔好白白走咗。
             BOOL filterLeave = NO;
             BOOL superFilterBlocked = NO;
+            BOOL normalImmediatePass = NO;
+            BOOL superImmediatePass = NO;
             double normalRemaining = -999;
             double superRemaining = -999;
             NSString *filterWaitReason = nil;
@@ -3177,8 +3425,10 @@ static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
                             normalInfo[@"title"], normalInfo[@"anchor"],
                             [normalInfo[@"remaining"] doubleValue],
                             [normalInfo[@"total"] doubleValue]);
-                        if ([filter[@"pass"] boolValue]) passSide = YES;
-                        else if ([filter[@"waitSeconds"] doubleValue] > 0) {
+                        if ([filter[@"pass"] boolValue]) {
+                            passSide = YES;
+                            normalImmediatePass = YES;
+                        } else if ([filter[@"waitSeconds"] doubleValue] > 0) {
                             passSide = YES;
                             filterWaitReason = [NSString stringWithFormat:
                                 @"普通福袋%@", filter[@"reasonText"] ?: @"卡時間等待"];
@@ -3201,8 +3451,10 @@ static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
                             superInfo[@"title"], superInfo[@"anchor"],
                             [superInfo[@"remaining"] doubleValue],
                             [superInfo[@"total"] doubleValue]);
-                        if ([filter[@"pass"] boolValue]) passSide = YES;
-                        else if ([filter[@"waitSeconds"] doubleValue] > 0) {
+                        if ([filter[@"pass"] boolValue]) {
+                            passSide = YES;
+                            superImmediatePass = YES;
+                        } else if ([filter[@"waitSeconds"] doubleValue] > 0) {
                             passSide = YES;
                             superFilterBlocked = YES;
                             filterWaitReason = [NSString stringWithFormat:
@@ -3240,7 +3492,8 @@ static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
                 }
             }
             BOOL joinPresent = NO;
-            if (!superSkippedEarly && !superFilterBlocked) {
+            if ((!superSkippedEarly && !superFilterBlocked) ||
+                normalImmediatePass || superImmediatePass) {
                 NSInteger joinCount = self.joinTapCount;
                 NSTimeInterval joinLast = self.lastJoinTapAt;
                 [self scanJoinButtonWithCount:&joinCount lastTap:&joinLast present:&joinPresent];
@@ -3250,6 +3503,26 @@ static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
                     self.superSeen = YES;
                     DY778PatrolLog(@"本房有一键参与按钮（超级福袋面板），停留等待参与");
                 }
+            }
+            // 手動開面板參與（1.1-51）：接口停用，巡房自己點入口。
+            // 篩選唔符合/兩邊都跳過就唔開面板；已參與唔再開。
+            {
+                BOOL manualBlocked = filterLeave ||
+                    (filterWaitReason.length && !normalImmediatePass &&
+                     !superImmediatePass) ||
+                    (([lucky containsString:@"筛选跳过"] ||
+                      [lucky containsString:@"本场已跳过"]) &&
+                     (superSkippedEarly || !DY778SuperLuckyFilterInfo())) ||
+                    (superSkippedEarly && !DY778LuckyFilterInfo());
+                BOOL manualParticipated =
+                    [lucky containsString:@"已参与"] ||
+                    [lucky containsString:@"等待开奖"] ||
+                    [superLucky containsString:@"超级福袋已参与"];
+                if (now >= self.roomSince)
+                    [self manualJoinTick:now joinPresent:joinPresent
+                                 blocked:manualBlocked
+                            participated:manualParticipated
+                                   lucky:lucky superLucky:superLucky];
             }
             BOOL hasLucky = [lucky containsString:@"发现福袋"] || [lucky containsString:@"准备参与"] ||
                 [lucky containsString:@"等待参与时机"] || [lucky containsString:@"口令"] ||
@@ -3312,7 +3585,8 @@ static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
             // 參與完唔等開獎，靠抖音開獎彈窗返去）。
 
             NSTimeInterval elapsed = now - self.roomSince;
-            BOOL seenAny = self.luckySeen || self.superSeen;
+            BOOL seenAny = self.luckySeen || self.superSeen ||
+                self.manualEntrySeenAt > 0 || joinPresent;
             if (self.inRoomMode && !seenAny &&
                 !self.roomNoLuckyLogged) {
                 self.roomNoLuckyLogged = YES;
@@ -3339,7 +3613,8 @@ static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
             if (self.inRoomMode &&
                 switchInterval < DY778ParticipatedConfirmSeconds)
                 switchInterval = DY778ParticipatedConfirmSeconds;
-            BOOL anyParticipated = normalParticipated || superParticipated;
+            BOOL anyParticipated = normalParticipated || superParticipated ||
+                self.manualJoined;
             // 上拉轉場（roomSince 未到）狀態可能仲係上一間，唔起計、
             // 唔豁免停留，免即刻再上拉跳過新房。
             BOOL roomReady = !self.inRoomMode || now >= self.roomSince;
@@ -3353,8 +3628,11 @@ static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
             BOOL participatedIntervalDone = !anyParticipated ||
                 self.participatedSince <= 0 ||
                 now - self.participatedSince >= switchInterval;
-            BOOL allDoneInRoom = (!self.luckySeen || normalDoneInRoom) &&
-                (!self.superSeen || superDoneInRoom) &&
+            // 手動流程完成/放棄（1.1-51）都當本房完成，唔等接口狀態。
+            BOOL allDoneInRoom = ((self.manualDone &&
+                    !joinPresent) ||
+                ((!self.luckySeen || normalDoneInRoom) &&
+                 (!self.superSeen || superDoneInRoom))) &&
                 participatedIntervalDone;
             if (self.inRoomMode) allDone = allDoneInRoom;
             // 面板开着（一键参与按钮在屏）不返回，等任务达成/已参与；
@@ -3431,6 +3709,8 @@ static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
                     filterWaitReason.length ? filterWaitReason :
                     elapsed < stay ? [NSString stringWithFormat:@"未滿最少停留%.0f秒", stay] :
                     joinPresent ? @"一鍵參與面板開著，等參與" :
+                    self.manualEntrySeenAt > 0 && !self.manualDone ?
+                    @"手動參與：等開福袋面板/點參與" :
                     !seenAny ? [NSString stringWithFormat:@"未偵測到福袋，等滿%.0f秒再查", stay] :
                     @"有福袋未完成，等參與/結束";
                 if (![reason isEqual:self.roomStayReason] ||
@@ -3464,6 +3744,7 @@ static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
                     self.joinTapCount = 0;
                     self.joinButtonSeenAt = 0;
                     self.lastJoinTapAt = 0;
+                    [self resetManualJoin];
                     self.roomNoLuckyLogged = NO;
                     self.roomExitMissTicks = 0;
                     self.previewSince = 0;

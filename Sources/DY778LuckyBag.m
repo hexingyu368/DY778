@@ -2156,6 +2156,25 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
         return;
     }
     if (!DY778Bool(@"lucky.enabled")) return;
+    // 手動參與模式（1.1-51，巡房中）：接口自動參與唔搶先，改由巡房
+    // 模仿手動開福袋面板點參與，避免「活动太火爆了」。狀態保持
+    // 「等待参与时机」畀巡房知道本房有福袋未參與；手動撳參與
+    // （joinRequested）唔受影響。詳情/資格查詢照常。
+    if (DY778ManualJoinModeActive()) {
+        [self refreshConditions]; [self refreshFanEligibility];
+        if ([DY778String(@"lucky.mode") isEqual:@"auto"] &&
+            self.phase == DY778LuckyAvailable && ![self attempted] &&
+            [self automaticWindowOpen] &&
+            ![self.status isEqual:@"筛选跳过本场"]) {
+            if (![self.status isEqual:@"等待参与时机"] ||
+                ![self.detail containsString:@"巡房手動參與模式"]) {
+                self.status = @"等待参与时机";
+                self.detail = @"巡房手動參與模式：等巡房模仿手動打開福袋面板點參與，接口唔搶先。";
+                [self emit];
+            }
+        }
+        return;
+    }
     [self refreshConditions]; [self refreshFanEligibility];
     if ([DY778String(@"lucky.mode") isEqual:@"auto"] && self.phase == DY778LuckyAvailable &&
         ![self attempted] && ![self officialPanelVisible] && !DY778LiveAssistantPresentationBlocksAutomation(self.host)) {

@@ -32,3 +32,10 @@ FOUNDATION_EXPORT NSDictionary *DY778LuckyFilterEvaluate(NSString *title, NSStri
 
 // 记录一条筛选日志（NSLog + 偏好设置内最近 100 条，键 luckyFilter.log）。
 FOUNDATION_EXPORT void DY778LuckyFilterLog(NSString *message);
+
+// 手動參與模式（1.1-51）：巡房期間接口自動參與停用，改由巡房模仿
+// 手動點左上福袋入口開面板、點一鍵參與/立即參與。接口搶先參與會
+// 觸發「活动太火爆了/详情接口尚未返回有效条件」。巡房開始 set YES、
+// 停止 set NO；非巡房時接口自動參與照舊。詳情查詢（只讀）不受影響。
+FOUNDATION_EXPORT BOOL DY778ManualJoinModeActive(void);
+FOUNDATION_EXPORT void DY778SetManualJoinModeActive(BOOL active);
