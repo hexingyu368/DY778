@@ -50,6 +50,11 @@ typedef NS_ENUM(NSInteger, DY778PatrolState) {
 @property(nonatomic) BOOL inRoomMode;
 @property(nonatomic) BOOL roomNoLuckyLogged;
 @property(nonatomic) NSInteger roomExitMissTicks;
+// 直播預覽（1.1-49）：上拉後停喺預覽畫面（無功能鍵/無退出直播），
+// 唔當離開停止；自動點入房，等功能框出現先繼續巡房。
+@property(nonatomic) NSTimeInterval previewSince;
+@property(nonatomic) NSTimeInterval lastPreviewTapAt;
+@property(nonatomic) NSInteger previewTapCount;
 // 入房停留 log 去重：原因變咗或隔 15 秒先再 log，講明停留原因同剩餘時間。
 @property(nonatomic, copy) NSString *roomFilterLogKey;
 @property(nonatomic, copy) NSString *roomStayReason;
@@ -3059,11 +3064,55 @@ static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
                 UIWindow *window = DY778ActiveWindow();
                 if (!window ||
                     !DY778FindExitLiveButton(window, self.button)) {
-                    if (++self.roomExitMissTicks >= 5) {
-                        [self stopWithReason:@"已離開直播間"];
+                    // 上拉後可能停喺直播預覽（無功能鍵/無退出直播，
+                    // 用戶截圖 2026-12-27）：唔當離開停止，自動點
+                    // 畫面中央入房，等功能框出現先繼續；30 秒入唔到
+                    // 先停止，避免真離開時無限等。
+                    self.roomExitMissTicks++;
+                    if (self.previewSince <= 0) {
+                        self.previewSince = now;
+                        self.previewTapCount = 0;
+                        self.lastPreviewTapAt = 0;
+                        DY778PatrolLog(@"偵測到直播預覽（無退出直播/功能框），唔當離開，自動點入房");
+                        [self setStatus:@"直播預覽，自動點入房中"];
+                    }
+                    if (now - self.previewSince >= 30) {
+                        DY778PatrolLog(@"直播預覽 30 秒未入到房，停止巡房");
+                        [self stopWithReason:@"直播預覽未入到房"];
                         return;
                     }
+                    if (window && now - self.lastPreviewTapAt >= 3) {
+                        self.lastPreviewTapAt = now;
+                        self.previewTapCount++;
+                        CGPoint point = CGPointMake(
+                            window.bounds.size.width * 0.5,
+                            window.bounds.size.height * 0.45);
+                        UIView *hit = [window hitTest:point withEvent:nil];
+                        BOOL tapped = NO;
+                        if (hit && hit != self.button &&
+                            ![NSStringFromClass(hit.class) hasPrefix:@"DY778"])
+                            tapped = DY778ClickChain(hit, window,
+                                @"直播預覽點入房", 10);
+                        DY778PatrolLog([NSString stringWithFormat:
+                            @"直播預覽自動點入房第 %ld 次（hit=%@，派發%@），等功能框出現",
+                            (long)self.previewTapCount,
+                            hit ? NSStringFromClass(hit.class) : @"無",
+                            tapped ? @"成功" : @"失敗"]);
+                    }
+                    return;
                 } else {
+                    if (self.previewSince > 0) {
+                        DY778PatrolLog([NSString stringWithFormat:
+                            @"已由直播預覽入房（功能框出現，等咗 %.0f 秒、點咗 %ld 次），繼續巡房",
+                            now - self.previewSince,
+                            (long)self.previewTapCount]);
+                        self.previewSince = 0;
+                        self.previewTapCount = 0;
+                        self.lastPreviewTapAt = 0;
+                        // 入房後重新計停留，免預覽時間食咗偵測窗。
+                        self.roomSince = now + 1;
+                        self.roomNoLuckyLogged = NO;
+                    }
                     self.roomExitMissTicks = 0;
                 }
             }
@@ -3383,6 +3432,9 @@ static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
                     self.lastJoinTapAt = 0;
                     self.roomNoLuckyLogged = NO;
                     self.roomExitMissTicks = 0;
+                    self.previewSince = 0;
+                    self.previewTapCount = 0;
+                    self.lastPreviewTapAt = 0;
                     self.roomFilterLogKey = nil;
                     self.roomStayReason = nil;
                     self.roomStayLoggedAt = 0;
