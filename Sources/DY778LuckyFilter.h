@@ -17,6 +17,12 @@
 //   luckyFilter.staySeconds      number 每房停留秒数
 //   luckyFilter.switchInterval   number 换房间隔秒数（至少 5）
 
+// 入房/見福袋後等幾秒先自動參與（1.1-50）：模仿手動打開面板再點，
+// 太快連續參與多間會打唔開/被限流。剩餘 <6 秒唔等，免錯過開獎。
+#define DY778JoinSettleSeconds 4.0
+// 參與後最少等幾秒確認先切房（覆蓋較細嘅換房間隔）。
+#define DY778ParticipatedConfirmSeconds 5.0
+
 // 评估一场福袋是否参与。title=奖品名，anchor=主播名，remaining=开奖剩余秒数（<0 表示未知），
 // total=本场总时长秒数（<=0 表示未知，此时按 remaining 所在区间估算卡时间档位）。
 // 返回 @{@"pass":BOOL, @"waitSeconds":NSNumber, @"reasonText":NSString}

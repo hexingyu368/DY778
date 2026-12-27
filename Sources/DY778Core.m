@@ -17,7 +17,7 @@
 #import "DY778ListClear.h"
 #import <math.h>
 
-NSString *const DY778Version = @"1.1-49";
+NSString *const DY778Version = @"1.1-50";
 #ifndef DY778_BUILD_TIME
 #define DY778_BUILD_TIME "未记录"
 #endif

@@ -88,6 +88,14 @@ static NSDictionary *SLADetail(NSDictionary *response) {
 
                 while (_order.count>256) { [_records removeObjectForKey:[_order firstObject]]; [_order removeObjectAtIndex:0]; }
             }
+            // 入房/見超級福袋起計（1.1-50）：換房或新活動重置，
+            // 參與動作等夠 DY778JoinSettleSeconds 先執行。
+            if (changed || !wasActive ||
+                ![[self record] objectForKey:@"settleStartAt"]) {
+                [[self record] setObject:@(now) forKey:@"settleStartAt"];
+                [[self record] removeObjectForKey:@"settleLogged"];
+                [[self record] removeObjectForKey:@"settleDoneLogged"];
+            }
             if (changed || !_seed || ![[self record] objectForKey:@"detail"] || now-SLANumber([self record],@"detailAt")>30) {
                 [[self record] setObject:@(now) forKey:@"nextRead"];
                 [[self record] setObject:@(YES) forKey:@"needsRead"];
@@ -178,6 +186,35 @@ static NSDictionary *SLADetail(NSDictionary *response) {
             }
         }
         double delay=isfinite(_operationDelay) ? MAX(0,MIN(5,_operationDelay)) : 0;
+        // 入房/見福袋等幾秒先參與（1.1-50）：模仿手動打開再點，
+        // 太快連續參與多間會打唔開。詳情查詢唔受影響（上面 detail
+        // 已排除）；剩餘 <6 秒唔等免錯過開獎。
+        {
+            double settleStart=SLANumber(r,@"settleStartAt");
+            if (settleStart<=0) settleStart=SLANumber(r,@"createdAt");
+            double settleWait=settleStart>0 ?
+                DY778JoinSettleSeconds-(now-settleStart) : 0;
+            NSNumber *remainingNum=[[self planAtTime:now]
+                objectForKey:@"remainingSeconds"];
+            double remaining=remainingNum ? remainingNum.doubleValue : -1;
+            if (settleWait>0 && (remaining<0 || remaining>=6)) {
+                if (!SLAFlag(r,@"settleLogged")) {
+                    [r setObject:@(YES) forKey:@"settleLogged"];
+                    DY778LuckyFilterLog([NSString stringWithFormat:
+                        @"超級福袋見到後等 %.0f 秒先自動參與（模仿手動打開再點，避免太快打唔開）：%@",
+                        DY778JoinSettleSeconds,
+                        SLAText([[self planAtTime:now] objectForKey:@"title"])]);
+                }
+                if (settleWait>delay) delay=settleWait;
+            } else if (settleStart>0 && settleWait<=0 &&
+                       SLAFlag(r,@"settleLogged") &&
+                       !SLAFlag(r,@"settleDoneLogged")) {
+                [r setObject:@(YES) forKey:@"settleDoneLogged"];
+                DY778LuckyFilterLog([NSString stringWithFormat:
+                    @"超級福袋已等夠 %.0f 秒，開始自動參與",
+                    DY778JoinSettleSeconds]);
+            }
+        }
         NSMutableDictionary *ready=[r objectForKey:@"readyTimes"];
         if (!ready) { ready=[NSMutableDictionary new]; [r setObject:ready forKey:@"readyTimes"]; }
         if (![ready objectForKey:actionKey]) [ready setObject:@(now) forKey:actionKey];

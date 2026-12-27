@@ -61,6 +61,9 @@ typedef NS_ENUM(NSInteger, DY778PatrolState) {
 @property(nonatomic) NSTimeInterval roomStayLoggedAt;
 // 本房首次偵測到已參與時間（1.1-45）：參與後等換房間隔就上拉，唔等開獎。
 @property(nonatomic) NSTimeInterval participatedSince;
+// 一鍵參與按鈕首次出現時間（1.1-50）：面板打開等幾秒先點，
+// 模仿手動；太快點/切房連續參與多間會打唔開。
+@property(nonatomic) NSTimeInterval joinButtonSeenAt;
 // 本房福袋開獎中（1.1-46）：倒計時到 0/開獎彈窗啱啱彈出但未開完，
 // 暫停換房等開獎結束（結果彈窗/狀態結束）先上拉，唔好開獎中途跳走。
 @property(nonatomic) NSTimeInterval drawingWaitSince;
@@ -2172,6 +2175,7 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
         self.luckySeen = NO;
         self.superSeen = NO;
         self.joinTapCount = 0;
+        self.joinButtonSeenAt = 0;
         self.lastJoinTapAt = 0;
         self.roomNoLuckyLogged = NO;
         self.roomExitMissTicks = 0;
@@ -2420,7 +2424,8 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
         [self.cycleRooms removeAllObjects];
         self.currentRoomAnchor = nil;
         self.luckySeen = NO; self.superSeen = NO;
-        self.joinTapCount = 0; self.lastJoinTapAt = 0;
+        self.joinTapCount = 0;
+        self.joinButtonSeenAt = 0; self.lastJoinTapAt = 0;
         self.roomNoLuckyLogged = NO; self.roomExitMissTicks = 0;
         self.roomFilterLogKey = nil; self.roomStayReason = nil;
         self.roomStayLoggedAt = 0;
@@ -2508,9 +2513,28 @@ static BOOL DY778SwipeUpInRoom(UIWindow *window, UIView *exclude) {
     DY778FindJoinCandidates(window, window, candidates, &budget);
     // 排除巡房浮动按钮自身（文案本就不命中，双保险）。
     if (self.button) [candidates removeObject:self.button];
-    if (!candidates.count) return NO;
+    if (!candidates.count) {
+        if (*count == 0) self.joinButtonSeenAt = 0;
+        return NO;
+    }
     if (present) *present = YES;
     NSTimeInterval now = CACurrentMediaTime();
+    // 面板打開等幾秒先點參與（1.1-50），未點過先等；
+    // 巡房據 present 停留，唔會切走。
+    if (*count == 0) {
+        if (self.joinButtonSeenAt <= 0) {
+            self.joinButtonSeenAt = now;
+            DY778PatrolLog([NSString stringWithFormat:
+                @"一鍵參與面板已打開，等 %.0f 秒先點（模仿手動，避免太快打唔開）",
+                DY778JoinSettleSeconds]);
+        }
+        if (now - self.joinButtonSeenAt < DY778JoinSettleSeconds)
+            return NO;
+        DY778PatrolLog([NSString stringWithFormat:
+            @"一鍵參與已等夠 %.0f 秒，開始點擊",
+            DY778JoinSettleSeconds]);
+        self.joinButtonSeenAt = now - DY778JoinSettleSeconds - 1;
+    }
     if (*count >= 3 || now - *lastTap < 3) return NO;
     // 限額計「嘗試次數」：失敗都計數+更新間隔，否則每秒重複刷 log
     // （真機：點擊失敗重複十幾次，限額形同虛設）。
@@ -2860,6 +2884,7 @@ static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
     self.luckySeen = NO;
     self.superSeen = NO;
     self.joinTapCount = 0;
+    self.joinButtonSeenAt = 0;
     self.lastJoinTapAt = 0;
     self.roomNoLuckyLogged = NO;
     self.roomExitMissTicks = 0;
@@ -2927,6 +2952,7 @@ static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
                 self.luckySeen = NO;
                 self.superSeen = NO;
                 self.joinTapCount = 0;
+                self.joinButtonSeenAt = 0;
                 self.lastJoinTapAt = 0;
                 self.currentCardView = card;
                 self.currentCardIdentity = identity;
@@ -2963,6 +2989,7 @@ static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
                 self.luckySeen = NO;
                 self.superSeen = NO;
                 self.joinTapCount = 0;
+                self.joinButtonSeenAt = 0;
                 self.lastJoinTapAt = 0;
                 self.currentCardView = cell;
                 self.currentCardIdentity = identity;
@@ -3306,6 +3333,12 @@ static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
             double switchInterval = DY778Number(@"luckyFilter.switchInterval");
             if (switchInterval < 0) switchInterval = 0;
             if (switchInterval > 30) switchInterval = 30;
+            // 參與後等確認先切房（1.1-50）：最少等
+            // DY778ParticipatedConfirmSeconds 秒，唔即刻上拉，
+            // 免參與未確認就切走、連續太快打唔開下一間。
+            if (self.inRoomMode &&
+                switchInterval < DY778ParticipatedConfirmSeconds)
+                switchInterval = DY778ParticipatedConfirmSeconds;
             BOOL anyParticipated = normalParticipated || superParticipated;
             // 上拉轉場（roomSince 未到）狀態可能仲係上一間，唔起計、
             // 唔豁免停留，免即刻再上拉跳過新房。
@@ -3314,7 +3347,7 @@ static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
                 self.participatedSince <= 0) {
                 self.participatedSince = now;
                 DY778PatrolLog([NSString stringWithFormat:
-                    @"本房已參與，等換房間隔 %.0f 秒後上拉下一間（唔等開獎）",
+                    @"本房已參與，等確認 %.0f 秒後先上拉下一間（唔等開獎、唔即刻切房）",
                     switchInterval]);
             }
             BOOL participatedIntervalDone = !anyParticipated ||
@@ -3429,6 +3462,7 @@ static UIView *DY778FindJumpButtonAnyWindow(UIWindow **windowOut) {
                     self.luckySeen = NO;
                     self.superSeen = NO;
                     self.joinTapCount = 0;
+                    self.joinButtonSeenAt = 0;
                     self.lastJoinTapAt = 0;
                     self.roomNoLuckyLogged = NO;
                     self.roomExitMissTicks = 0;

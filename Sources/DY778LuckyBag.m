@@ -927,6 +927,11 @@ typedef NS_ENUM(NSUInteger, DY778LuckyPhase) {
 @property(nonatomic) NSTimeInterval filterInitialRemaining;
 @property(nonatomic, copy) NSString *filterLoggedKey;
 @property(nonatomic) NSTimeInterval filterRecheckAt;
+// 見福袋後等幾秒先自動參與（1.1-50），按本場 key+session 計。
+@property(nonatomic) NSTimeInterval autoJoinSettleAt;
+@property(nonatomic, copy) NSString *autoJoinSettleKey;
+@property(nonatomic) NSUInteger autoJoinSettleSession;
+@property(nonatomic) NSTimeInterval autoJoinRecheckAt;
 @property(nonatomic) NSUInteger commentRetries;
 @property(nonatomic) BOOL commentReceiptPending;
 @property(nonatomic, weak) id ownedCommentOwner;
@@ -2160,6 +2165,50 @@ static UIView *DY778LuckyInfoBlock(UILabel *label, NSString *symbol, UIColor *co
                 self.detail=@"达到设置的时间后，助手将核对资格并参与本场福袋。";
             }
             return;
+        }
+        // 入房/見福袋等幾秒先點參與（1.1-50）：模仿手動打開再點，
+        // 太快切房連續參與多間會打唔開。剩餘 <6 秒唔等免錯過。
+        {
+            NSTimeInterval now=CACurrentMediaTime();
+            NSString *key=[self key] ?: @"";
+            double remaining=self.deadline>now ? self.deadline-now : -1;
+            if (![self.autoJoinSettleKey isEqual:key] ||
+                self.autoJoinSettleSession!=self.session) {
+                self.autoJoinSettleKey=key;
+                self.autoJoinSettleSession=self.session;
+                self.autoJoinSettleAt=now;
+                self.autoJoinRecheckAt=0;
+                if (remaining<0 || remaining>=6)
+                    DY778LuckyFilterLog([NSString stringWithFormat:
+                        @"普通福袋見到後等 %.0f 秒先自動參與（模仿手動打開再點，避免太快打唔開）：%@",
+                        DY778JoinSettleSeconds,self.prizeTitle ?: @""]);
+            }
+            double wait=DY778JoinSettleSeconds-(now-self.autoJoinSettleAt);
+            if (wait>0 && (remaining<0 || remaining>=6)) {
+                self.status=@"等待参与时机";
+                self.detail=[NSString stringWithFormat:
+                    @"入房後先等 %.0f 秒再參與，避免太快打唔開。",wait];
+                [self emit];
+                if (now>=self.autoJoinRecheckAt) {
+                    self.autoJoinRecheckAt=now+wait+0.5;
+                    NSUInteger generation=self.generation;
+                    __weak typeof(self) weakSelf=self;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                        (int64_t)((wait+0.1)*NSEC_PER_SEC)),
+                        dispatch_get_main_queue(),^{
+                        DY778LuckyCoordinator *c=weakSelf;
+                        if (c && c.generation==generation &&
+                            [key isEqual:[c key]]) [c considerAutoJoin];
+                    });
+                }
+                return;
+            }
+            if (wait<=0 && self.autoJoinRecheckAt!=-1) {
+                self.autoJoinRecheckAt=-1;
+                DY778LuckyFilterLog([NSString stringWithFormat:
+                    @"普通福袋已等夠 %.0f 秒，開始自動參與：%@",
+                    DY778JoinSettleSeconds,self.prizeTitle ?: @""]);
+            }
         }
         [self scheduleJoin];
     }
