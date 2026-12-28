@@ -11,6 +11,32 @@
 static char DY778CSDAttachedKey;
 static NSTimer *DY778CSDTimer;
 static BOOL DY778CSDScanning;
+static BOOL DY778CSDBusy;
+
+static dispatch_queue_t DY778CSDQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("com.dy778.comment-sticker-download", DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
+static void DY778CSDToast(NSString *message) {
+    dispatch_async(dispatch_get_main_queue(), ^{ DY778Toast(message); });
+}
+static void DY778CSDSuccessToast(NSString *message) {
+    dispatch_async(dispatch_get_main_queue(), ^{ DY778SuccessToast(message); });
+}
+static BOOL DY778CSDBeginWork(void) {
+    @synchronized ([NSObject class]) {
+        if (DY778CSDBusy) return NO;
+        DY778CSDBusy = YES;
+        return YES;
+    }
+}
+static void DY778CSDEndWork(void) {
+    @synchronized ([NSObject class]) { DY778CSDBusy = NO; }
+}
 
 static void DY778CSDLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 static void DY778CSDLog(NSString *format, ...) {
@@ -192,65 +218,90 @@ static NSString *DY778CSDExtensionForData(NSData *data, NSString *url) {
     return [@[@"gif", @"png", @"jpg", @"jpeg", @"webp"] containsObject:ext] ? ext : nil;
 }
 
+// 保存全程背景執行：授權回調、寫臨時檔、PHPhotoLibrary 都唔佔主線程；主線程只出 toast。
+// 呼叫前必須已 DY778CSDBeginWork，呢度負責 EndWork。
 static void DY778CSDSaveDataToPhotos(NSData *data, NSString *extension, NSString *label) {
     NSString *uti = [extension isEqualToString:@"gif"] ? @"com.compuserve.gif" :
                     [extension isEqualToString:@"png"] ? @"public.png" :
                     [extension isEqualToString:@"webp"] ? @"org.webmproject.webp" : @"public.jpeg";
-    [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:^(PHAuthorizationStatus status) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (status != PHAuthorizationStatusAuthorized && status != PHAuthorizationStatusLimited) {
-                DY778Toast(@"保存失败：请允许添加照片到相册");
-                DY778CSDLog(@"photo authorization denied status=%ld", (long)status);
-                return;
-            }
-            NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
-                [NSString stringWithFormat:@"DY778-sticker-%@.%@", NSUUID.UUID.UUIDString, extension]];
-            NSError *error = nil;
-            if (![data writeToFile:path options:NSDataWritingAtomic error:&error]) {
-                DY778Toast(@"保存失败：写入临时文件出错");
-                DY778CSDLog(@"temp write failed %@", error.localizedDescription);
-                return;
-            }
-            [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
-                PHAssetCreationRequest *request = [PHAssetCreationRequest creationRequestForAsset];
-                PHAssetResourceCreationOptions *options = [PHAssetResourceCreationOptions new];
-                options.uniformTypeIdentifier = uti;
-                options.shouldMoveFile = YES;
-                [request addResourceWithType:PHAssetResourceTypePhoto
-                                     fileURL:[NSURL fileURLWithPath:path] options:options];
-            } completionHandler:^(BOOL success, NSError *saveError) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (success) {
-                        DY778SuccessToast([NSString stringWithFormat:@"%@已保存到相册", label]);
-                        DY778CSDLog(@"saved %@ ext=%@ bytes=%lu", label, extension, (unsigned long)data.length);
-                    } else {
-                        DY778Toast([NSString stringWithFormat:@"保存失败：%@", saveError.localizedDescription ?: @"相册拒绝"]);
-                        DY778CSDLog(@"photo save failed %@", saveError.localizedDescription);
-                    }
-                    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
-                });
-            }];
+    dispatch_async(DY778CSDQueue(), ^{
+        __block BOOL finished = NO;
+        // 看門狗：相簿保存 20 秒未回就提示，唔好令用戶以為卡死（保存本身仍可能完成）
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)), DY778CSDQueue(), ^{
+            if (!finished) DY778CSDToast(@"保存較慢，請稍等，唔好重複點");
         });
-    }];
+        [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:^(PHAuthorizationStatus status) {
+            dispatch_async(DY778CSDQueue(), ^{
+                if (status != PHAuthorizationStatusAuthorized && status != PHAuthorizationStatusLimited) {
+                    finished = YES; DY778CSDEndWork();
+                    DY778CSDToast(@"保存失败：请允许添加照片到相册");
+                    DY778CSDLog(@"photo authorization denied status=%ld", (long)status);
+                    return;
+                }
+                NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"DY778-sticker-%@.%@", NSUUID.UUID.UUIDString, extension]];
+                NSError *error = nil;
+                if (![data writeToFile:path options:NSDataWritingAtomic error:&error]) {
+                    finished = YES; DY778CSDEndWork();
+                    DY778CSDToast(@"保存失败：寫入臨時文件出錯");
+                    DY778CSDLog(@"temp write failed %@", error.localizedDescription);
+                    return;
+                }
+                [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+                    PHAssetCreationRequest *request = [PHAssetCreationRequest creationRequestForAsset];
+                    PHAssetResourceCreationOptions *options = [PHAssetResourceCreationOptions new];
+                    options.uniformTypeIdentifier = uti;
+                    options.shouldMoveFile = YES;
+                    [request addResourceWithType:PHAssetResourceTypePhoto
+                                         fileURL:[NSURL fileURLWithPath:path] options:options];
+                } completionHandler:^(BOOL success, NSError *saveError) {
+                    dispatch_async(DY778CSDQueue(), ^{
+                        finished = YES; DY778CSDEndWork();
+                        if (success) {
+                            DY778CSDSuccessToast([NSString stringWithFormat:@"%@已保存到相册", label]);
+                            DY778CSDLog(@"saved %@ ext=%@ bytes=%lu", label, extension, (unsigned long)data.length);
+                        } else {
+                            DY778CSDToast([NSString stringWithFormat:@"保存失敗：%@", saveError.localizedDescription ?: @"相册拒绝"]);
+                            DY778CSDLog(@"photo save failed %@", saveError.localizedDescription);
+                        }
+                        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+                    });
+                }];
+            });
+        }];
+    });
 }
 
 static void DY778CSDDownloadCandidate(DY778CSDCandidate *candidate) {
     NSURL *url = [NSURL URLWithString:candidate.url];
-    if (!url) { DY778Toast(@"下载链接无效"); return; }
-    DY778Toast(@"正在下载原图…");
+    if (!url) { DY778CSDToast(@"下载链接无效"); return; }
+    if (!DY778CSDBeginWork()) { DY778CSDToast(@"正在下載/保存，請稍等"); return; }
+    DY778CSDToast(@"正在下载原图…");
     DY778CSDLog(@"download key=%@ score=%ld host=%@ path=%@", candidate.key, (long)candidate.score,
                 url.host ?: @"", url.path ?: @"");
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
-        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:30];
+        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20];
     [request setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
    forHTTPHeaderField:@"User-Agent"];
-    [[[NSURLSession sharedSession] dataTaskWithRequest:request
+    NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    config.timeoutIntervalForRequest = 20;
+    config.timeoutIntervalForResource = 30;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
+    [[session dataTaskWithRequest:request
         completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-            dispatch_async(dispatch_get_main_queue(), ^{
+            // 處理同保存全部去背景隊列，唔好喺主線程驗格式/寫檔
+            dispatch_async(DY778CSDQueue(), ^{
                 NSInteger status = [(NSHTTPURLResponse *)response statusCode];
+                if (data.length > 30 * 1024 * 1024) {
+                    DY778CSDEndWork();
+                    DY778CSDToast(@"下載失敗：文件太大");
+                    DY778CSDLog(@"download too large bytes=%lu", (unsigned long)data.length);
+                    return;
+                }
                 NSString *extension = data.length ? DY778CSDExtensionForData(data, candidate.url) : nil;
                 if (error || status >= 400 || !extension) {
-                    DY778Toast(@"下载失败，链接可能已过期");
+                    DY778CSDEndWork();
+                    DY778CSDToast(error.code == NSURLErrorTimedOut ? @"下載超時，請再試" : @"下载失败，链接可能已过期");
                     DY778CSDLog(@"download failed status=%ld error=%@ bytes=%lu",
                                 (long)status, error.localizedDescription, (unsigned long)data.length);
                     return;
@@ -261,27 +312,34 @@ static void DY778CSDDownloadCandidate(DY778CSDCandidate *candidate) {
                                options:0 range:NSMakeRange(0, MIN(data.length, (NSUInteger)4096))].location != NSNotFound);
                 DY778CSDSaveDataToPhotos(data, extension, animated ? @"动图" : @"表情/图片");
             });
+            [session finishTasksAndInvalidate];
         }] resume];
 }
 
-// 当前显示图兜底：动图帧编码成 GIF，静态图存 PNG
+// 当前显示图兜底：只可喺背景隊列叫（GIF 編碼/PNG 壓縮好食 CPU，喺主線程會卡死成個界面）
 static NSData *DY778CSDDisplayedImageData(UIImage *image, NSString **extension) {
     if (!image) return nil;
     @try {
         if (image.images.count > 1) {
+            // 幀數封頂：太多幀抽稀，防編碼食爆 CPU/記憶體
+            NSUInteger totalFrames = image.images.count;
+            NSUInteger stride = totalFrames > 180 ? (totalFrames + 179) / 180 : 1;
+            NSUInteger frameCount = (totalFrames + stride - 1) / stride;
             NSMutableData *data = [NSMutableData data];
             CGImageDestinationRef destination = CGImageDestinationCreateWithData(
-                (__bridge CFMutableDataRef)data, CFSTR("com.compuserve.gif"), image.images.count, NULL);
+                (__bridge CFMutableDataRef)data, CFSTR("com.compuserve.gif"), frameCount, NULL);
             if (!destination) return nil;
             NSDictionary *gifProperties = @{(__bridge NSString *)kCGImagePropertyGIFDictionary:
                 @{(__bridge NSString *)kCGImagePropertyGIFLoopCount: @0}};
             CGImageDestinationSetProperties(destination, (__bridge CFDictionaryRef)gifProperties);
-            NSTimeInterval frameDuration = image.duration > 0 ? image.duration / image.images.count : 0.1;
+            NSTimeInterval frameDuration = image.duration > 0 ? image.duration / frameCount : 0.1;
             NSDictionary *frameProperties = @{(__bridge NSString *)kCGImagePropertyGIFDictionary:
                 @{(__bridge NSString *)kCGImagePropertyGIFDelayTime: @(MAX(frameDuration, 0.02))}};
-            for (UIImage *frame in image.images)
+            for (NSUInteger i = 0; i < totalFrames; i += stride) {
+                UIImage *frame = image.images[i];
                 if (frame.CGImage)
                     CGImageDestinationAddImage(destination, frame.CGImage, (__bridge CFDictionaryRef)frameProperties);
+            }
             BOOL ok = CGImageDestinationFinalize(destination);
             CFRelease(destination);
             if (ok && data.length) { *extension = @"gif"; return data; }
@@ -332,7 +390,12 @@ static UIImage *DY778CSDFindDisplayedImage(UIView *view) {
             preferredStyle:UIAlertControllerStyleActionSheet];
         if (best) {
             [sheet addAction:[UIAlertAction actionWithTitle:@"⬇ 下载到相册" style:UIAlertActionStyleDefault
-                handler:^(__unused UIAlertAction *action) { DY778CSDDownloadCandidate(best); }]];
+                handler:^(__unused UIAlertAction *action) {
+                    [sheet dismissViewControllerAnimated:YES completion:nil];
+                    // 唔靠 dismiss 回調（點 action 本身已在收起，回調未必嚟）：等選單收起先開始
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{ DY778CSDDownloadCandidate(best); });
+                }]];
             [sheet addAction:[UIAlertAction actionWithTitle:@"复制原图链接" style:UIAlertActionStyleDefault
                 handler:^(__unused UIAlertAction *action) {
                     UIPasteboard.generalPasteboard.string = best.url;
@@ -342,10 +405,19 @@ static UIImage *DY778CSDFindDisplayedImage(UIView *view) {
         if (displayed) {
             [sheet addAction:[UIAlertAction actionWithTitle:best ? @"保存当前显示图" : @"⬇ 保存到相册"
                 style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-                    NSString *extension = nil;
-                    NSData *data = DY778CSDDisplayedImageData(displayed, &extension);
-                    if (data.length && extension) DY778CSDSaveDataToPhotos(data, extension, @"表情/图片");
-                    else DY778Toast(@"当前显示图无法导出");
+                    // 先收起選單，再喺背景編碼+保存；主線程唔做任何重活，唔會卡死
+                    [sheet dismissViewControllerAnimated:YES completion:nil];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        if (!DY778CSDBeginWork()) { DY778CSDToast(@"正在下載/保存，請稍等"); return; }
+                        DY778CSDToast(@"正在保存…");
+                        dispatch_async(DY778CSDQueue(), ^{
+                            NSString *extension = nil;
+                            NSData *data = DY778CSDDisplayedImageData(displayed, &extension);
+                            if (data.length && extension) DY778CSDSaveDataToPhotos(data, extension, @"表情/图片");
+                            else { DY778CSDEndWork(); DY778CSDToast(@"当前显示图无法导出"); }
+                        });
+                    });
                 }]];
         }
         [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
