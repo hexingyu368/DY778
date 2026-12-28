@@ -50,6 +50,7 @@
 #import "DY778RadarStore.h"
 #import "DY778SearchCapture.h"
 #import "DY778RoomPatrol.h"
+#import "DY778CommentStickerDownload.h"
 
 typedef void (*DY778ModuleInstaller)(void);
 typedef NS_ENUM(NSUInteger, DY778ModuleIndex) {
@@ -103,6 +104,7 @@ typedef NS_ENUM(NSUInteger, DY778ModuleIndex) {
     DY778ModuleAIComment,
     DY778ModuleSearchCapture,
     DY778ModuleRoomPatrol,
+    DY778ModuleCommentStickerDownload,
 };
 static DY778ModuleInstaller const DY778ModuleInstallers[] = {
     DY778InstallCoreHooks,
@@ -155,6 +157,7 @@ static DY778ModuleInstaller const DY778ModuleInstallers[] = {
     DY778InstallAIComment,
     DY778InstallSearchCaptureHooks,
     DY778InstallRoomPatrol,
+    DY778InstallCommentStickerDownload,
 };
 static const NSUInteger DY778ModuleInstallerCount = sizeof(DY778ModuleInstallers) / sizeof(DY778ModuleInstallers[0]);
 static NSUInteger DY778ModuleInstallerIndex;
@@ -232,6 +235,8 @@ static BOOL DY778ModuleShouldInstall(DY778ModuleIndex module) {
             return DY778Bool(@"searchCapture.enabled");
         case DY778ModuleRoomPatrol:
             return YES;
+        case DY778ModuleCommentStickerDownload:
+            return DY778Bool(@"comments.stickerDownload");
         case DY778ModuleAIComment:
             return DY778Bool(@"aiComment.enabled") || [DY778Preferences() arrayForKey:@"aiComment.toolbarOrder"].count ||
                 [DY778Preferences() arrayForKey:@"aiComment.toolbarHidden"].count;

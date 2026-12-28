@@ -1113,6 +1113,8 @@ static NSString *DY778CommentPreviewIssue(NSString *sample) {
             DY778Section(@"评论排序", @"默认关闭。开启后重新打开评论区即可，在右上角放大按钮左侧显示排序图标；切换此开关无需重启抖音。安装新包后需完全退出并重开抖音。可选点赞最多、回复最多、时间最近、图片实况或恢复默认；按当前作品记住选择。只整理已经加载的评论，继续下滑加载后会重新排序。图片实况优先显示图片或实况评论，其余评论保留；置顶与特殊内容保留位置，回复随主评论移动。", @[
                 DY778Row(@"启用评论排序", @"点赞最多 · 回复最多 · 时间最近 · 图片实况 · 恢复默认", @"switch", @"comments.sortEnabled", @"line.3.horizontal.decrease"),
                 DY778Row(@"排序按钮外观", @"自定义图标 · 保留图片透明区域 · 透明按钮背景", @"action", @"commentSort.appearance", @"paintpalette")]),
+            DY778Section(@"表情/动图下载", @"长按评论里的表情、动图或图片，弹出下载按钮；优先下载 animateURL/origin 原图（无水印），动图以 GIF 原文件存入相册。只找到预览图时会提示可能带水印。", @[
+                DY778Row(@"长按下载评论表情/动图", @"无水印原图优先 · 保存到相册", @"switch", @"comments.stickerDownload", @"arrow.down.circle")]),
             DY778Section(@"正文显示", @"默认关闭。开启后立即展开当前可见的长评论，后续浏览的长评论也会自动展开。仍可点击“收起”，在当前评论面板内不会再次自动展开您手动操作过的评论。", @[
                 DY778Row(@"评论正文默认展开", @"保留原生展开与收起操作", @"switch", @"comments.enabled", @"text.alignleft")]),
             DY778Section(@"评论可见性", @"发布成功8秒后开始查询，结果直接Toast并轻震动。", @[

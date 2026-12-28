@@ -17,7 +17,7 @@
 #import "DY778ListClear.h"
 #import <math.h>
 
-NSString *const DY778Version = @"1.1-51";
+NSString *const DY778Version = @"1.1-52";
 #ifndef DY778_BUILD_TIME
 #define DY778_BUILD_TIME "未记录"
 #endif
@@ -115,7 +115,7 @@ NSDictionary *DY778DefaultValues(void) {
         @"liveAnalysis.enabled": @NO, @"liveAnalysis.compact": @NO, @"liveAnalysis.audienceValues": @YES, @"liveAnalysis.localGiftRank": @NO,
         @"liveAnalysis.audienceDefault": @"contribution",
         @"displayStats.enabled": @NO, @"spark.enabled": @NO, @"listClear.enabled": @NO,
-        @"comments.visibilityEnabled": @NO, @"comments.enabled": @NO, @"comments.publishColor": @"default",
+        @"comments.visibilityEnabled": @NO, @"comments.enabled": @NO, @"comments.stickerDownload": @YES, @"comments.publishColor": @"default",
         @"comments.presetType": @32, @"comments.presetPattern": @"all",
         @"comments.sortEnabled": @NO, @"comments.sortChoices": @{},
         @"comments.sortIconPNG": @"", @"comments.sortTransparentBackground": @NO,
